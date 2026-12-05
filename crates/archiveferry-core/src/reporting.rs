@@ -16,6 +16,15 @@ pub fn status(job: &Path) -> Result<Value> {
     summary["physical_files"] = physical.into();
     summary["planned_output_bytes"] = needed.into();
     summary["shared_output_references"] = repeated.into();
+    if crate::restore::has_derivatives(&c)? {
+        let (all, verified): (i64, i64) = c.query_row(
+            "SELECT count(*),count(*) FILTER(WHERE verified=1) FROM restorations",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        summary["derivative_records"] = all.into();
+        summary["verified_derivatives"] = verified.into();
+    }
     let last: Option<String> = c.query_row(
         "SELECT (SELECT operation||': '||detail FROM events ORDER BY rowid DESC LIMIT 1)",
         [],
@@ -49,6 +58,19 @@ pub fn report(job: &Path, mut out: impl Write, checksums: bool) -> Result<()> {
                 r.get::<_, String>(1)?
             )?;
         }
+        if crate::restore::has_derivatives(&tx)? {
+            let mut query =
+                tx.prepare("SELECT DISTINCT sha,output FROM restorations ORDER BY output")?;
+            let mut rows = query.query([])?;
+            while let Some(r) = rows.next()? {
+                writeln!(
+                    out,
+                    "{}  {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                )?;
+            }
+        }
         return Ok(());
     }
     let mut stmt = tx.prepare("SELECT e.id,p.path,e.path,e.ordinal,e.kind,e.size,e.sha,e.blake,e.output,e.state,e.relation,e.media_id,e.captured,e.error,e.title FROM entries e JOIN parts p ON e.part=p.id ORDER BY e.id")?;
@@ -66,6 +88,20 @@ pub fn report(job: &Path, mut out: impl Write, checksums: bool) -> Result<()> {
             serde_json::to_writer(&mut out, &record)?;
             writeln!(out)?;
         }
+    }
+    Ok(())
+}
+
+pub fn audit(job: &Path, mut out: impl Write) -> Result<()> {
+    let c = db(job)?;
+    let mut query = c.prepare("SELECT rowid,time,operation,detail FROM events ORDER BY rowid")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        serde_json::to_writer(
+            &mut out,
+            &json!({"id":row.get::<_,i64>(0)?,"utc":row.get::<_,String>(1)?,"operation":row.get::<_,String>(2)?,"detail":row.get::<_,String>(3)?}),
+        )?;
+        writeln!(out)?;
     }
     Ok(())
 }

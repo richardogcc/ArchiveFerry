@@ -26,3 +26,6 @@ release version:
     just check
     just audit
     python3 scripts/publish.py "{{version}}"
+
+benchmark files="1000": build
+    python3 benchmarks/local.py --files "{{files}}"

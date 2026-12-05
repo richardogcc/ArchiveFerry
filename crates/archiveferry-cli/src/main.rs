@@ -70,6 +70,18 @@ enum Command {
         #[arg(long)]
         media: i64,
     },
+    /// Create a separate baseline JPEG with a verified EXIF capture instant in UTC.
+    RestoreDate {
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        media: i64,
+    },
+    /// Stream dated job operations and review decisions as JSON Lines.
+    Audit {
+        #[arg(long)]
+        job: PathBuf,
+    },
     /// Show local engine capabilities and optional metadata tools on PATH.
     Doctor,
 }
@@ -112,6 +124,8 @@ fn main() -> Result<()> {
             engine::resolve(&job, sidecar, media)?;
             println!("{}", engine::status(&job)?);
         }
+        Command::RestoreDate { job, media } => println!("{}", engine::restore_date(&job, media)?),
+        Command::Audit { job } => engine::audit(&job, io::stdout().lock())?,
         Command::Doctor => {
             let version = |program: &str, arg: &str| {
                 std::process::Command::new(program)

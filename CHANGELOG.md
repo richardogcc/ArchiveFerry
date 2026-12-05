@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.1.0-alpha.2] - 2026-12-05
+
+### Added
+
+- Opt-in JPEG capture-date restoration in separate verified derivatives, a schema backup before enabling derivative tracking, extended SHA-256 manifests and JSON Lines audit events.
+- Black-box regressions for a killed migration process, exclusive locking, archive CRC, EXIF readback and Motion Photo trailer preservation.
+
+### Fixed
+
+- Resume a draft release using its GitHub database ID when the public tag endpoint does not expose drafts.
+
 ## [0.1.0-alpha.1] - 2026-12-05
 
 ### Added

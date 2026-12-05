@@ -1,13 +1,16 @@
 """Black-box preservation and recovery checks. Only generated inputs in a private tempdir."""
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 import warnings
 import zipfile
@@ -126,6 +129,88 @@ class Migration(unittest.TestCase):
         self.assertEqual(record["output"],photo["output"])
         (self.dest/auxiliary["output"]).write_bytes(b"altered")
         self.action("catalog",ok=False)
+
+    @unittest.skipUnless(shutil.which("exiftool"),"optional ExifTool integration")
+    def test_restored_date_readback_and_recovery(self):
+        image=(Path(__file__).parent/"fixtures/red-16x16.jpg").read_bytes()
+        (self.src/"photo.jpg").write_bytes(image)
+        (self.src/"photo.jpg.json").write_text(json.dumps({"title":"photo.jpg","photoTakenTime":{"timestamp":"946684800"}}))
+        self.plan(self.src)
+        self.action("migrate")
+        media=next(r for r in self.rows() if r["kind"]=="photo")
+        restored=json.loads(self.action("restore-date","--media",media["id"]))
+        out=self.dest/restored["output"]
+        before=out.stat().st_mtime_ns
+        fields=json.loads(subprocess.check_output(["exiftool","-j","-DateTimeOriginal","-OffsetTimeOriginal",out]))[0]
+        self.assertEqual((fields["DateTimeOriginal"],fields["OffsetTimeOriginal"]),("2000:01:01 00:00:00","+00:00"))
+        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(),restored["processed_sha256"])
+        self.assertEqual((self.dest/media["output"]).read_bytes(),image)
+        self.assertEqual((self.src/"photo.jpg").read_bytes(),image)
+        self.action("restore-date","--media",media["id"])
+        self.assertEqual(before,out.stat().st_mtime_ns)
+        backups=list(self.job.glob("before-v3-*.sqlite"))
+        self.assertEqual(len(backups),1)
+        with sqlite3.connect(backups[0]) as backup:
+            self.assertEqual(backup.execute("PRAGMA user_version").fetchone()[0],2)
+            self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+        self.action("verify")
+        self.assertIn(restored["output"],self.action("report","--format","sha256"))
+        self.assertIn("restore-date",self.action("audit"))
+        out.write_bytes(b"damage")
+        self.action("verify",ok=False)
+        self.assertEqual(json.loads(self.action("status"))["counts"]["verified_derivatives"],0)
+
+    def test_embedded_trailer_preserved(self):
+        image=(Path(__file__).parent/"fixtures/red-16x16.jpg").read_bytes()+b"synthetic-video-trailer"
+        (self.src/"motion.jpg").write_bytes(image)
+        (self.src/"motion.jpg.json").write_text(json.dumps({"title":"motion.jpg","photoTakenTime":{"timestamp":"946684800"}}))
+        self.plan(self.src)
+        self.action("migrate")
+        media=next(r for r in self.rows() if r["kind"]=="photo")
+        self.action("restore-date","--media",media["id"],ok=False)
+        self.assertFalse((self.dest/"Derivatives").exists())
+        self.assertEqual((self.dest/media["output"]).read_bytes(),image)
+
+    def test_job_lock_is_exclusive(self):
+        (self.src/"a").touch()
+        self.plan(self.src)
+        with (self.job/"job.lock").open("rb") as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.action("migrate",ok=False)
+        self.assertEqual(list(self.dest.iterdir()),[])
+        self.action("resume")
+
+    def test_archive_checksum_is_enforced(self):
+        part=self.root/"damaged.zip"
+        with zipfile.ZipFile(part,"w",zipfile.ZIP_STORED) as out:
+            out.writestr("photo.jpg",b"preservation-fixture")
+        part.write_bytes(part.read_bytes().replace(b"preservation-fixture",b"preservation-changed"))
+        self.plan(part,ok=False)
+        self.assertFalse(json.loads(self.action("status"))["plan_ready"])
+
+    def test_real_process_interruption(self):
+        for i in range(120):
+            (self.src/f"{i:04}.png").write_bytes(f"entry {i}".encode())
+        self.plan(self.src)
+        proc=subprocess.Popen([CLI,"migrate","--job",self.job],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        try:
+            until=time.monotonic()+15
+            while not list(self.dest.glob("Library/Unknown-Date/*.png")):
+                self.assertIsNone(proc.poll())
+                self.assertLess(time.monotonic(),until)
+                time.sleep(0.001)
+            proc.kill()
+            proc.wait(timeout=10)
+            self.assertLess(proc.returncode,0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
+        self.action("resume")
+        values=json.loads(self.action("verify"))["counts"]
+        self.assertEqual(values["verified_files"],120)
+        self.assertEqual(len(list(self.dest.rglob("*.png"))),120)
 
     def test_existing_bytes_and_verify(self):
         (self.src/"file.png").write_bytes(b"first")

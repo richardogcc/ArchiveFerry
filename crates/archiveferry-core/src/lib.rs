@@ -2,13 +2,16 @@
 mod catalog;
 pub use catalog::{catalog, resolve};
 mod content;
+mod jpeg;
+mod restore;
+pub use restore::restore_date;
 mod metadata;
 mod paths;
 mod reporting;
 mod source;
 mod transfer;
 use anyhow::{Context, Result, ensure};
-pub use reporting::{report, status};
+pub use reporting::{audit, report, status};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs, io,
@@ -24,7 +27,7 @@ pub(crate) fn db(job: &Path) -> Result<Connection> {
     ensure!(
         matches!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            1 | 2
+            1..=3
         ),
         "unsupported inventory schema"
     );

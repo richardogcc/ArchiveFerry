@@ -19,3 +19,9 @@ Parent 6e67f2d. The 13 black-box tests now include two independent metadata sets
 ## Release candidate
 
 Parent 8d991f3. Reproduce the package gate with just release-dry-run at the release tag. Each host tarball embeds the commit, SBOM, notices and executable hash and runs the 13 synthetic black-box tests after extraction. The local GitHub CLI reports repository access without write:packages. GHCR is not configured in Docker. Publish checked GitHub release assets; retain the Dockerfile and Compose method for local builds. Next: verify remote asset digests and record the actual tested platforms.
+
+## Verified release and preservation follow-up
+
+Alpha 1 (fbe33b4) published with all 12 remote asset digests checked. Downloaded the macOS ARM64 assets and independently verified all three checksum entries. Extracted executables passed all 13 black-box cases on macOS ARM64, Linux ARM64 and emulated Linux AMD64. Packaging needed Python 3.13 on Linux because the Python in the base Rust image lacked the tar data filter. A draft was recovered by its GitHub ID without replacing any asset. A fresh Compose container per step preserved a two-part migration through verify and catalog using host bind mounts and a non-root identity. The project validation scope is local storage and Docker; physical NAS testing remains pending.
+
+Alpha 2 adds an opt-in single-asset restore and independent readback for an EXIF-free baseline JPEG. The original, processed, staged and published content are checked. Schema 3 enables derivative tracking after VACUUM INTO and an integrity check. Next priorities include date restoration for additional containers, album conflict review, normalized XMP and portable CLI/report UX.

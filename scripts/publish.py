@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
-import tempfile
 from package import output, require, sha
 
 
@@ -21,7 +20,8 @@ def remote_release(tag):
     entries=json.loads(output("gh","release","list","--limit","1000","--repo",REPO,"--json","tagName"))
     if not any(r["tagName"]==tag for r in entries):
         return None
-    return json.loads(output("gh","api",f"repos/{REPO}/releases/tags/{tag}"))
+    release_id=output("gh","release","view",tag,"--repo",REPO,"--json","databaseId","--jq",".databaseId")
+    return json.loads(output("gh","api",f"repos/{REPO}/releases/{release_id}"))
 
 
 def run(version):

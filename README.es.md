@@ -46,10 +46,14 @@ ArchiveFerry copia una exportación de Google Takeout a un directorio local o mo
 
 `Library` agrupa fotos y vídeos reconocidos por extensión. El año y el mes UTC proceden de una fecha de captura en un JSON inequívoco con nombre, directorio y título coincidentes. `Unknown-Date` agrupa fechas desconocidas. `Evidence` conserva JSON y auxiliares. El informe JSON Lines relaciona origen, ruta interna, ordinal, salida, hashes, decisión de asociación y estado. Los directorios vacíos quedan inventariados.
 
-La copia conserva el contenido binario. Quedan pendientes la escritura de metadatos embebidos, reproducción validada de Live/Motion Photos, álbumes nativos, seguimiento incremental completo e interfaces web y de escritorio. Los permisos, atributos extendidos y fechas del sistema de archivos quedan fuera del formato de copia. Los informes pueden contener rutas privadas.
+La copia conserva el contenido binario. Quedan pendientes la restauración embebida de más formatos y campos, reproducción validada de Live/Motion Photos, álbumes nativos, seguimiento incremental completo e interfaces web y de escritorio. Los permisos, atributos extendidos y fechas del sistema de archivos quedan fuera del formato de copia. Los informes pueden contener rutas privadas.
 
 La opción `--consolidate-exact` de `plan` permite compartir una salida con idénticos bytes, cuenta, carpeta de año y mes y extensión. Cada entrada conserva sus relaciones e identidad lógica. Las firmas de formatos comunes también intervienen en la clasificación. Tras verificar, exporta `archiveferry catalog --job "$job" > "$job/catalog.jsonl"` para obtener los metadatos con procedencia y la membresía de carpetas con un único marcador de álbum. Para resolver un conflicto usa los ID reales del informe con `archiveferry resolve --job "$job" --sidecar 12 --media 8`. La revisión conserva la ruta de publicación ya planificada.
+
+Si tienes ExifTool 13.x y un JPEG baseline compatible sin EXIF, puedes restaurar la fecha de captura después de verificar la asociación con su JSON. Ejecuta `archiveferry restore-date --job "$job" --media 8` sustituyendo 8 por el ID real de la foto. Obtendrás otra copia en `Derivatives` con fecha y zona UTC. La CLI relee las etiquetas y compara todos los bytes salvo el segmento EXIF añadido. El original y la copia de `Library` se conservan. Consulta las decisiones con `archiveferry audit --job "$job"`.
 
 Para desinstalar usa `cargo uninstall archiveferry`. Conserva los trabajos para futuras verificaciones. Consulta el [estado de las pruebas](docs/development/STATUS.md), las [limitaciones y recuperación](docs/guides/verification.md), el [análisis de alternativas](docs/research/competitive-analysis.md) y la [licencia Apache-2.0](LICENSE).
 
 Los mantenedores pueden crear y probar el paquete del equipo con `just release-dry-run`. [Procedimiento de publicación local](docs/development/releasing.md)
+
+[Matriz de compatibilidad](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)

@@ -110,7 +110,7 @@ def main():
         shutil.copytree("docs",package/"docs")
         collect_dependencies(package,host,commit,version,date,name)
         write_json(package/"platform.json",{"version":version,"commit":commit,"target":host,"rustc":rust.splitlines()[0],
-                   "binary_sha256":sha(package/"archiveferry"),"signing":"unsigned","schema_reader":[1,2]})
+                   "binary_sha256":sha(package/"archiveferry"),"signing":"unsigned","schema_reader":[1,2,3]})
         archive=work/(name+".tar.gz")
         with archive.open("wb") as file, gzip.GzipFile(filename="",fileobj=file,mode="wb",mtime=0) as compressed, tarfile.open(fileobj=compressed,mode="w") as tar:
             for path in [package,*sorted(package.rglob("*"))]:

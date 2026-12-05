@@ -7,13 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Target {
-    root: PathBuf,
+pub(crate) struct Target {
+    pub(crate) root: PathBuf,
     identity: String,
     _handle: File,
 }
 impl Target {
-    fn open(conn: &Connection) -> Result<Self> {
+    pub(crate) fn open(conn: &Connection) -> Result<Self> {
         let (root, identity, ready): (String, String, bool) =
             conn.query_row("SELECT destination,identity,ready FROM job", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -35,7 +35,7 @@ impl Target {
         target.check()?;
         Ok(target)
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             paths::identity(&self.root)? == self.identity,
             "destination identity changed; restore the original mount"
@@ -44,7 +44,7 @@ impl Target {
     }
 }
 
-fn check_file(path: &Path, size: u64, sha: &str) -> Result<()> {
+pub(crate) fn check_file(path: &Path, size: u64, sha: &str) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     ensure!(
         m.is_file() && m.len() == size,
@@ -130,7 +130,7 @@ fn replay(conn: &Connection, target: &Target, copy: bool) -> Result<()> {
     target.check()
 }
 
-fn publish(
+pub(crate) fn publish(
     target: &Target,
     relative: &str,
     reader: &mut dyn io::Read,
@@ -209,6 +209,7 @@ fn verify_entries(conn: &Connection, target: &Target) -> Result<()> {
         )?;
     }
     target.check()?;
+    failures += crate::restore::verify_derivatives(conn, target)?;
     if failures > 0 {
         bail!("{failures} outputs failed verification; inspect report")
     }

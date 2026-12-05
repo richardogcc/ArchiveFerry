@@ -51,13 +51,17 @@ ArchiveFerry copies the files you received from Google Takeout to a local or mou
 | `Evidence/` | Original JSON, unknown files, hidden files and auxiliary bytes. |
 | Private job and JSON Lines report | Source account, part, path, ordinal, original names, content hashes, sidecar match, status, errors and output mapping. Directory entries are recorded as structural records. |
 
-Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, ExifTool restoration, advanced incremental change tracking, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
+Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, broader embedded-tag restoration, advanced incremental change tracking, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
 
 ## Metadata, albums and exact duplicates
 
 Use `archiveferry plan --consolidate-exact` with the usual plan arguments to share a physical output for identical bytes in the same account, date folder and extension. This optional layout uses content-based filenames and can reuse outputs across exports with the same account alias. Each input retains a row, provenance and separate metadata. The default keeps separate copies. Selected JPEG, PNG, GIF, TIFF, WebP, AVI and ISO media signatures supplement extension-based classification.
 
 After migration, run `archiveferry catalog --job "$job" > "$job/catalog.jsonl"`. This verifies the destination, exports separate media records, preserves both provider and EXIF GPS alternatives, and records folder membership where exactly one album metadata marker is present. Use `archiveferry resolve --job "$job" --sidecar 12 --media 8` with IDs from your report to persist a reviewed relationship. This changes the catalog association and leaves planned filenames intact. [Review and recovery guide](docs/guides/metadata-recovery.md)
+
+## Restore a missing capture date
+
+With ExifTool 13.x installed, select a verified, metadata-free baseline JPEG and a resolved Takeout capture time. Run `archiveferry restore-date --job "$job" --media 8` with its real report ID. The CLI writes a separate file under Derivatives, records UTC explicitly, reads the EXIF tags back and compares every byte outside the added EXIF segment. Original files stay available in Library. Subsequent verify and SHA-256 manifests include the derivative. [Limits, audit and recovery](docs/guides/metadata-recovery.md)
 
 ## Operations
 
@@ -66,3 +70,5 @@ After migration, run `archiveferry catalog --job "$job" > "$job/catalog.jsonl"`.
 Run `just check`, `just test`, `just build` and `just audit` locally. The end-to-end checks require Python 3, the audit uses cargo-deny and Gitleaks. To remove the locally installed CLI run `cargo uninstall archiveferry`. Keep job data for later verification. Own code is [Apache-2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 Local maintainers can build and validate a host package with `just release-dry-run`. [Release procedure](docs/development/releasing.md)
+
+[Compatibility matrix](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
