@@ -858,11 +858,74 @@ async fn get_browse(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct PathBody {
+    path: String,
+}
+
+async fn post_expand_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PathBody>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, true) {
+        return e.into_response();
+    }
+    let path = match state.confine_existing(&body.path) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(archives) = engine::expand_archive_directory(&path) {
+        let paths: Vec<String> = archives
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        Json(json!({ "expanded": true, "paths": paths })).into_response()
+    } else {
+        Json(json!({ "expanded": false, "paths": [path.to_string_lossy()] })).into_response()
+    }
+}
+
+async fn post_delete_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<JobBody>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, true) {
+        return e.into_response();
+    }
+    let job = match state.confine_existing(&body.job) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    if let Ok(m) = state.runs.lock()
+        && let Some(run) = m.get(&job)
+        && run.state == "running"
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "job is currently running; pause or cancel it first"})),
+        )
+            .into_response();
+    }
+    match engine::delete_job_state(&state.state_root, &job) {
+        Ok(()) => {
+            if let Ok(mut m) = state.runs.lock() {
+                m.remove(&job);
+            }
+            Json(json!({ "deleted": true, "job": job })).into_response()
+        }
+        Err(e) => api_err(e).into_response(),
+    }
+}
+
 fn build_router(state: AppState, static_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/api/defaults", get(get_defaults))
         .route("/api/browse", get(get_browse))
+        .route("/api/expand-source", post(post_expand_source))
+        .route("/api/delete-job", post(post_delete_job))
         .route("/api/doctor", get(doctor))
         .route("/api/jobs", get(list_jobs))
         .route("/api/status", get(get_status))

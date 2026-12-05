@@ -5,7 +5,7 @@ use rawzip::{CompressionMethod, ZipArchive};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 
@@ -85,6 +85,48 @@ impl Budget {
         ensure!(item.directory || !name.is_empty(), "missing filename");
         Ok(name)
     }
+}
+
+fn is_supported_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".zip") || lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
+}
+
+fn is_ignorable_os_junk(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// If `dir` is a real directory whose visible direct children are exclusively regular archive
+/// files (`.zip`, `.tgz`, `.tar.gz`) with no subdirectories, symlinks, or loose media files,
+/// returns those archive paths sorted by filename so selecting a folder of Google Takeout parts
+/// expands them automatically instead of copying opaque `.zip` blobs.
+pub fn expand_archive_directory(dir: &Path) -> Option<Vec<PathBuf>> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if meta.is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut archives = Vec::new();
+    for entry in rd {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignorable_os_junk(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let emeta = fs::symlink_metadata(&path).ok()?;
+        if emeta.is_symlink() || !emeta.is_file() || !is_supported_archive_name(&name) {
+            return None;
+        }
+        archives.push(path);
+    }
+    if archives.is_empty() {
+        return None;
+    }
+    archives.sort();
+    Some(archives)
 }
 
 pub fn visit(path: &Path, callback: &mut Visitor<'_>) -> Result<()> {
@@ -589,6 +631,37 @@ mod tests {
         assert_eq!(seen[0].0, "Takeout/Google Photos/clip.mp4");
         assert_eq!(seen[0].1, payload.len() as u64);
         assert_eq!(seen[0].2, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn expand_archive_directory_detects_archive_bundles_safely() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bundle = temp.path().join("Photos Backup");
+        fs::create_dir(&bundle)?;
+        fs::write(bundle.join(".DS_Store"), b"junk")?;
+        fs::write(bundle.join("takeout-002.zip"), b"")?;
+        fs::write(bundle.join("takeout-001.zip"), b"")?;
+        fs::write(bundle.join("takeout-003.tgz"), b"")?;
+
+        let expanded = expand_archive_directory(&bundle).expect("should expand archive bundle");
+        let names: Vec<_> = expanded
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["takeout-001.zip", "takeout-002.zip", "takeout-003.tgz"]
+        );
+
+        // Adding a loose photo disables expansion so no non-archive file is ever skipped.
+        fs::write(bundle.join("extra.jpg"), b"img")?;
+        assert!(expand_archive_directory(&bundle).is_none());
+
+        // Empty directories never expand.
+        let empty = temp.path().join("empty");
+        fs::create_dir(&empty)?;
+        assert!(expand_archive_directory(&empty).is_none());
         Ok(())
     }
 }

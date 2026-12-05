@@ -316,6 +316,51 @@ async fn cmd_list_jobs(state: tauri::State<'_, DesktopState>) -> Result<Value, S
 }
 
 #[tauri::command]
+async fn cmd_expand_source(path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if let Some(archives) = engine::expand_archive_directory(&p) {
+            let paths: Vec<String> = archives
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            json!({ "expanded": true, "paths": paths })
+        } else {
+            json!({ "expanded": false, "paths": [path] })
+        }
+    })
+    .await
+    .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_delete_job(
+    state: tauri::State<'_, DesktopState>,
+    job: String,
+) -> Result<Value, String> {
+    let runs = state.runs.clone();
+    let path = PathBuf::from(&job);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(m) = runs.lock()
+            && let Some(run) = m.get(&path)
+            && run.state == "running"
+        {
+            return Err(
+                "This migration is currently running; pause or cancel it before deleting."
+                    .to_owned(),
+            );
+        }
+        engine::delete_job_state(&default_jobs_root(), &path).map_err(err_str)?;
+        if let Ok(mut m) = runs.lock() {
+            m.remove(&path);
+        }
+        Ok(json!({ "deleted": true, "job": job }))
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
 async fn cmd_doctor() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let tool = |bin: &str, arg: &str| {
@@ -689,6 +734,8 @@ fn main() {
             cmd_pick_folder,
             cmd_open_folder,
             cmd_list_jobs,
+            cmd_expand_source,
+            cmd_delete_job,
             cmd_doctor,
             cmd_plan,
             cmd_status,

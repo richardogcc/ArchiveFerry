@@ -182,6 +182,18 @@ export const api = {
 
   openFolder: (path: string) => tauriInvoke<void>("cmd_open_folder", { path }),
 
+  expandSource: (token: string, path: string) =>
+    isTauriDesktop()
+      ? tauriInvoke<{ expanded: boolean; paths: string[] }>("cmd_expand_source", { path })
+      : webFetch<{ expanded: boolean; paths: string[] }>("/api/expand-source", token, "POST", {
+          path
+        }),
+
+  deleteJob: (token: string, job: string) =>
+    isTauriDesktop()
+      ? tauriInvoke<{ deleted: boolean; job: string }>("cmd_delete_job", { job })
+      : webFetch<{ deleted: boolean; job: string }>("/api/delete-job", token, "POST", { job }),
+
   doctor: (token: string) =>
     isTauriDesktop()
       ? tauriInvoke<Record<string, unknown>>("cmd_doctor")

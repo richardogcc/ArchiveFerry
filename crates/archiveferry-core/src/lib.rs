@@ -28,6 +28,7 @@ pub use reporting::{ReportFormat, audit, report, report_with_options, status};
 mod restore;
 pub use restore::{export_xmp, restore_batch, restore_date};
 mod source;
+pub use source::expand_archive_directory;
 mod transfer;
 pub use transfer::{
     ExecutionProfile, MigrateOptions, migrate, migrate_with_config, migrate_with_options,
@@ -153,10 +154,33 @@ pub fn plan_with_config(
         .canonicalize()?;
     let job = parent.join(job.file_name().context("invalid job path")?);
     ensure!(!paths::inside(&parent, &dst)?, "state overlaps destination");
-    let roots = inputs
-        .iter()
-        .map(|p| paths::existing(p))
-        .collect::<Result<Vec<_>>>()?;
+    let mut roots = Vec::new();
+    for raw in inputs {
+        let canon = paths::existing(raw)?;
+        ensure!(
+            !paths::inside(&canon, &dst)?
+                && !paths::inside(&dst, &canon)?
+                && !paths::inside(&parent, &canon)?,
+            "source overlaps destination or state"
+        );
+        if let Some(archives) = source::expand_archive_directory(&canon) {
+            if let Some(ref p) = options.progress {
+                let label = canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("folder");
+                p.log(format!(
+                    "Detected {} archive(s) inside {label}; opening automatically",
+                    archives.len()
+                ));
+            }
+            for archive in archives {
+                roots.push(paths::existing(&archive)?);
+            }
+        } else {
+            roots.push(canon);
+        }
+    }
     for (i, p) in roots.iter().enumerate() {
         ensure!(
             !paths::inside(p, &dst)? && !paths::inside(&dst, p)? && !paths::inside(&parent, p)?,
@@ -359,4 +383,68 @@ fn inventory(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Safely delete a local ArchiveFerry job state folder (`inventory.sqlite` / `job.lock`)
+/// strictly confined as a direct child of `state_root`. Never touches source or destination data.
+pub fn delete_job_state(state_root: &Path, job: &Path) -> Result<()> {
+    let root_canon = state_root
+        .canonicalize()
+        .context("invalid jobs state root")?;
+    let meta = fs::symlink_metadata(job).context("job directory not found")?;
+    ensure!(
+        !meta.is_symlink() && meta.is_dir(),
+        "job path must be a local directory"
+    );
+    let job_canon = job.canonicalize().context("invalid job directory")?;
+    ensure!(
+        job_canon.parent() == Some(root_canon.as_path()),
+        "refusing to delete job outside local jobs state directory"
+    );
+    ensure!(
+        job_canon.join("inventory.sqlite").is_file(),
+        "directory does not appear to be an ArchiveFerry job"
+    );
+    if job_canon.join("job.lock").is_file() {
+        let guard =
+            lock(&job_canon).context("job is currently active; pause or cancel it first")?;
+        drop(guard);
+    }
+    fs::remove_dir_all(&job_canon).context("failed to remove local job state directory")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_job_state_removes_only_confined_idle_job_folders() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("jobs");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&outside)?;
+
+        let job = root.join("migracion-1");
+        fs::create_dir(&job)?;
+        fs::write(job.join("inventory.sqlite"), b"placeholder")?;
+        fs::write(job.join("job.lock"), b"")?;
+
+        // Outside directory must be rejected even if it contains inventory.sqlite
+        fs::write(outside.join("inventory.sqlite"), b"placeholder")?;
+        assert!(delete_job_state(&root, &outside).is_err());
+        assert!(outside.exists());
+
+        // Non-job directory inside root must be rejected
+        let non_job = root.join("not-a-job");
+        fs::create_dir(&non_job)?;
+        assert!(delete_job_state(&root, &non_job).is_err());
+        assert!(non_job.exists());
+
+        // Valid idle job folder is cleanly removed
+        delete_job_state(&root, &job)?;
+        assert!(!job.exists());
+        Ok(())
+    }
 }

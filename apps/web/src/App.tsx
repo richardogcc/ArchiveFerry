@@ -210,6 +210,7 @@ export function App() {
   const [statusEnv, setStatusEnv] = useState<JobStatusEnvelope | null>(null);
   const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
   const [dedupSummary, setDedupSummary] = useState<Record<string, unknown> | null>(null);
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState<string | null>(null);
 
   // Advanced panel state
   const [doctorJson, setDoctorJson] = useState<Record<string, unknown> | null>(null);
@@ -333,12 +334,40 @@ export function App() {
     }
   };
 
+  const addSourcePathWithAutoExpand = async (rawPath: string) => {
+    const clean = rawPath.trim();
+    if (!clean) return;
+    try {
+      const expanded = await api.expandSource(token, clean);
+      if (expanded.expanded && expanded.paths.length > 0) {
+        addInputs(expanded.paths);
+        setNotice({
+          kind: "ok",
+          text:
+            lang === "es"
+              ? `Se detectaron automáticamente ${expanded.paths.length} archivo(s) comprimido(s) dentro de «${baseName(clean)}».`
+              : `Automatically detected ${expanded.paths.length} archive file(s) inside “${baseName(clean)}”.`
+        });
+        return;
+      }
+    } catch {
+      // Fall back to adding the path directly; backend also expands on plan.
+    }
+    addInputs([clean]);
+  };
+
   const handlePickSourceFolder = async () => {
     setNotice(null);
     if (desktop) {
       try {
         const folder = await api.pickFolder(t.pickFolder);
-        if (folder) addInputs([folder]);
+        if (folder) {
+          if (sourceKind === "apple-photos") {
+            addInputs([folder]);
+          } else {
+            await addSourcePathWithAutoExpand(folder);
+          }
+        }
       } catch (e) {
         setNotice({ kind: "err", text: e instanceof Error ? e.message : String(e) });
       }
@@ -442,7 +471,28 @@ export function App() {
   };
 
   const handlePause = async () => {
-    await runAction(() => api.cancel(token, job), t.pauseSafeNote);
+    await runAction(() => api.cancel(token, job), t.cancellingMsg);
+  };
+
+  const handleDeleteHistoryJob = async (targetJob: string) => {
+    const res = await runAction(() => api.deleteJob(token, targetJob), t.histDeletedMsg);
+    if (res) {
+      setConfirmDeleteJob(null);
+      setHistory((prev) => prev.filter((h) => h.job !== targetJob));
+      if (job === targetJob) {
+        setStatusEnv(null);
+        setConflicts([]);
+        setDedupSummary(null);
+        if (defaults?.state_root) {
+          const secs = Math.floor(Date.now() / 1000);
+          setJob(`${defaults.state_root}/migracion-${secs}`);
+        } else {
+          setJob("");
+        }
+        if (step >= 3) setStep(1);
+      }
+      void loadEnvironment(token);
+    }
   };
 
   const handleVerify = async (targetJob = job) => {
@@ -753,8 +803,13 @@ export function App() {
                     <button
                       onClick={() => {
                         if (manualInput.trim()) {
-                          addInputs([manualInput.trim()]);
+                          const p = manualInput.trim();
                           setManualInput("");
+                          if (sourceKind === "apple-photos") {
+                            addInputs([p]);
+                          } else {
+                            void addSourcePathWithAutoExpand(p);
+                          }
                         }
                       }}
                     >
@@ -1053,16 +1108,25 @@ export function App() {
                 <div className="footer-nav">
                   {isMigrating ? (
                     <button className="danger big-action" disabled={busy} onClick={handlePause}>
-                      ⏸ {t.pauseBtn}
+                      ⏹ {t.pauseBtn}
                     </button>
                   ) : (
-                    <button
-                      className="primary big-action"
-                      disabled={busy}
-                      onClick={handleStartMigration}
-                    >
-                      ▶ {t.resumeBtn}
-                    </button>
+                    <div className="row">
+                      <button
+                        className="primary big-action"
+                        disabled={busy}
+                        onClick={handleStartMigration}
+                      >
+                        ▶ {t.resumeBtn}
+                      </button>
+                      <button
+                        className="danger"
+                        disabled={busy}
+                        onClick={startFreshWizard}
+                      >
+                        ✕ {t.exitCopyBtn}
+                      </button>
+                    </div>
                   )}
                   {!isMigrating && counts && counts.verified_files >= counts.planned_files && (
                     <button className="primary big-action" onClick={() => setStep(5)}>
@@ -1163,12 +1227,15 @@ export function App() {
         {/* ===================== HISTORY VIEW ===================== */}
         {view === "history" && (
           <section className="card">
-            <div className="row" style={{ justifyContent: "space-between", marginBottom: "1rem" }}>
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
               <h2 className="card-title" style={{ margin: 0 }}>
                 {t.histTitle}
               </h2>
               <button onClick={() => void loadEnvironment(token)}>{t.histRefresh}</button>
             </div>
+            <p className="card-sub" style={{ marginBottom: "1rem" }}>
+              🔒 {t.histNote}
+            </p>
             {history.length === 0 ? (
               <p className="card-sub">{t.histEmpty}</p>
             ) : (
@@ -1182,6 +1249,8 @@ export function App() {
                       hc.planned_files > 0 &&
                       hc.verified_files >= hc.planned_files &&
                       hc.failed_files === 0;
+                    const jobRunning = h.active_task?.state === "running";
+                    const askingConfirm = confirmDeleteJob === h.job;
                     return (
                       <div key={h.job} className="chip">
                         <div className="chip-meta">
@@ -1196,10 +1265,48 @@ export function App() {
                           </span>
                         </div>
                         <div className="row">
-                          <button onClick={() => void handleVerify(h.job)}>{t.histVerify}</button>
-                          <button className="primary" onClick={() => void handleOpenJobFromHistory(h)}>
-                            {t.histOpen}
-                          </button>
+                          {askingConfirm ? (
+                            <>
+                              <span style={{ fontSize: "0.8rem", fontWeight: 600 }}>
+                                {t.histConfirmDelete}
+                              </span>
+                              <button
+                                className="danger"
+                                disabled={busy}
+                                onClick={() => void handleDeleteHistoryJob(h.job)}
+                              >
+                                {t.histConfirmYes}
+                              </button>
+                              <button
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteJob(null)}
+                              >
+                                {t.histConfirmNo}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                disabled={busy || jobRunning}
+                                onClick={() => void handleVerify(h.job)}
+                              >
+                                {t.histVerify}
+                              </button>
+                              <button
+                                className="primary"
+                                onClick={() => void handleOpenJobFromHistory(h)}
+                              >
+                                {t.histOpen}
+                              </button>
+                              <button
+                                className="danger"
+                                disabled={busy || jobRunning}
+                                onClick={() => setConfirmDeleteJob(h.job)}
+                              >
+                                🗑️ {t.histDelete}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -1314,6 +1421,8 @@ export function App() {
           onSelect={(paths) => {
             if (webPicker === "dest") {
               if (paths[0]) setDestination(paths[0]);
+            } else if (webPicker === "source-folder" && paths[0] && sourceKind !== "apple-photos") {
+              void addSourcePathWithAutoExpand(paths[0]);
             } else {
               addInputs(paths);
             }

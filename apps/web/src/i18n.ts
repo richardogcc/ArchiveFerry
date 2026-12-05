@@ -29,7 +29,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     takeoutHelpToggle: "¿Cómo descargo mis fotos de Google Photos?",
     takeoutHelp1: "Entra en takeout.google.com, pulsa «Desmarcar todo» y marca solo Google Fotos.",
     takeoutHelp2: "Elige «Exportar una vez», formato .zip y descarga TODAS las partes que te envíe Google.",
-    takeoutHelp3: "Vuelve aquí y selecciona todos los archivos .zip descargados a la vez (sin descomprimirlos).",
+    takeoutHelp3: "Vuelve aquí y selecciona los archivos .zip o directamente la carpeta donde los guardaste: ArchiveFerry los detectará automáticamente.",
     pickFiles: "Elegir archivos (.zip / .tgz)",
     pickFolder: "Elegir carpeta",
     useDetectedApple: "Usar mi Fototeca de Apple detectada",
@@ -109,9 +109,10 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     s4Sub: "Cada archivo se copia a un temporal y se comprueba byte a byte antes de darlo por válido.",
     phaseCopy: "Copiando archivos sin tocar originales",
     phaseVerify: "Verificando integridad en destino",
-    pauseBtn: "Pausar sin perder progreso",
+    pauseBtn: "Cancelar / Pausar copia",
     resumeBtn: "Reanudar copia",
-    pauseSafeNote: "Si necesitas pausar o se apaga el ordenador, al pulsar «Reanudar» continuará justo donde lo dejó sin repetir archivos ya verificados.",
+    exitCopyBtn: "Volver al inicio",
+    pauseSafeNote: "Si cancelas o pausas la copia, se detiene al instante sin corromper nada. Podrás reanudarla cuando quieras o borrarla desde el Historial.",
     verifiedOf: "verificados",
 
     // Step 5
@@ -136,10 +137,16 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
 
     // History
     histTitle: "Historial de migraciones",
+    histNote: "Eliminar un registro del historial solo borra el seguimiento interno en tu ordenador; nunca borra tus fotos originales ni las ya copiadas.",
     histEmpty: "Todavía no hay migraciones guardadas en este equipo.",
     histRefresh: "Actualizar lista",
     histOpen: "Abrir / Continuar",
     histVerify: "Comprobar ahora",
+    histDelete: "Eliminar",
+    histConfirmDelete: "¿Borrar registro?",
+    histConfirmYes: "Sí, borrar",
+    histConfirmNo: "No",
+    histDeletedMsg: "Registro eliminado del historial (tus fotos no se han tocado).",
 
     // Advanced
     advTitle: "Herramientas avanzadas y diagnóstico",
@@ -181,7 +188,7 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     takeoutHelpToggle: "How do I download my photos from Google Photos?",
     takeoutHelp1: "Open takeout.google.com, click 'Deselect all', and check only Google Photos.",
     takeoutHelp2: "Choose 'Export once', .zip format, and download ALL parts Google generates.",
-    takeoutHelp3: "Come back here and select all downloaded .zip files at once (no unzipping required).",
+    takeoutHelp3: "Come back here and pick the .zip files—or simply pick the folder containing them and ArchiveFerry will detect them automatically.",
     pickFiles: "Choose files (.zip / .tgz)",
     pickFolder: "Choose folder",
     useDetectedApple: "Use my detected Apple Photos Library",
@@ -258,9 +265,10 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     s4Sub: "Every file is staged and verified byte-for-byte before being marked complete.",
     phaseCopy: "Copying bytes without touching originals",
     phaseVerify: "Verifying integrity at destination",
-    pauseBtn: "Pause safely",
+    pauseBtn: "Cancel / Pause copy",
     resumeBtn: "Resume copy",
-    pauseSafeNote: "If you pause or lose power, resuming picks up right where it stopped without redoing verified files.",
+    exitCopyBtn: "Back to start",
+    pauseSafeNote: "Cancelling or pausing stops safely mid-file without corrupting anything. You can resume later or delete the record from History.",
     verifiedOf: "verified",
 
     s5Title: "Migration complete and verified!",
@@ -283,10 +291,16 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     finalWarning: "Safety reminder: before deleting anything from Google Photos, open sample photos and videos on your NAS and ensure you have a second independent backup (RAID is not a backup).",
 
     histTitle: "Migration History",
+    histNote: "Deleting a history item only removes ArchiveFerry's local tracking folder on your computer—it never deletes your original or copied photos.",
     histEmpty: "No saved migrations found on this computer yet.",
     histRefresh: "Refresh list",
     histOpen: "Open / Resume",
     histVerify: "Verify now",
+    histDelete: "Delete",
+    histConfirmDelete: "Delete record?",
+    histConfirmYes: "Yes, delete",
+    histConfirmNo: "No",
+    histDeletedMsg: "History record deleted (your photos were not touched).",
 
     advTitle: "Advanced tools & diagnostics",
     advDoctorTitle: "System & optional tool status",
