@@ -1,6 +1,10 @@
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    thread,
+    time::{Duration, Instant},
+};
 
 pub struct Content {
     pub sha: String,
@@ -15,12 +19,23 @@ pub fn stream(
     out: &mut dyn Write,
     capture: bool,
 ) -> Result<Content> {
+    stream_throttled(input, size, out, capture, None)
+}
+
+pub fn stream_throttled(
+    input: &mut dyn Read,
+    size: u64,
+    out: &mut dyn Write,
+    capture: bool,
+    max_bytes_per_sec: Option<u64>,
+) -> Result<Content> {
     let mut sha = Sha256::new();
     let mut blake = blake3::Hasher::new();
     let mut json = Vec::new();
     let mut prefix = Vec::with_capacity(32);
     let mut copied = 0;
     let mut buf = [0; 64 * 1024];
+    let started = Instant::now();
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 {
@@ -35,6 +50,15 @@ pub fn stream(
         out.write_all(chunk)?;
         if capture && size <= 1024 * 1024 {
             json.extend_from_slice(chunk);
+        }
+        if let Some(rate) = max_bytes_per_sec
+            && rate > 0
+        {
+            let expected = Duration::from_secs_f64(copied as f64 / rate as f64);
+            let elapsed = started.elapsed();
+            if expected > elapsed {
+                thread::sleep(expected - elapsed);
+            }
         }
     }
     ensure!(

@@ -1,8 +1,11 @@
 //! Persistent local plans for immutable exports.
+pub mod adapters;
 pub mod albums;
 pub use albums::{AlbumExportMode, export_albums};
 mod catalog;
-pub use catalog::{catalog, catalog_with_options, resolve};
+pub use catalog::{catalog, catalog_with_options, list_conflicts, resolve};
+pub mod config;
+pub use config::AppConfig;
 mod content;
 pub mod contracts;
 pub mod dedup;
@@ -24,7 +27,10 @@ mod restore;
 pub use restore::{export_xmp, restore_batch, restore_date};
 mod source;
 mod transfer;
-pub use transfer::{ExecutionProfile, migrate, migrate_with_options, migrate_with_profile, verify};
+pub use transfer::{
+    ExecutionProfile, MigrateOptions, migrate, migrate_with_config, migrate_with_options,
+    migrate_with_profile, verify, verify_with_workers,
+};
 
 use crate::{
     contracts::{MediaInspector, MetadataProvider, MetadataReconciler, SourceAdapter},

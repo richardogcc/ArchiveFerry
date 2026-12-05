@@ -10,7 +10,23 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Instant,
 };
+
+/// Runtime controls for migration execution (profile, throttling, error handling, cancellation).
+#[derive(Clone, Default)]
+pub struct MigrateOptions {
+    pub profile: ExecutionProfile,
+    pub continue_on_error: bool,
+    pub max_bandwidth_mbps: Option<u64>,
+    pub progress_stderr: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
 
 /// Resource and checkpoint batching profile for migration execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,6 +274,17 @@ pub fn migrate_with_options(
     profile: ExecutionProfile,
     continue_on_error: bool,
 ) -> Result<()> {
+    migrate_with_config(
+        job,
+        &MigrateOptions {
+            profile,
+            continue_on_error,
+            ..MigrateOptions::default()
+        },
+    )
+}
+
+pub fn migrate_with_config(job: &Path, opts: &MigrateOptions) -> Result<()> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
@@ -276,20 +303,18 @@ pub fn migrate_with_options(
             &mut conn,
             &target,
             false,
-            profile,
+            opts,
             already_verified > 0,
             has_quarantine,
-            continue_on_error,
         )?;
         let _destination_guard = target.lock_files(true)?;
         replay(
             &mut conn,
             &target,
             true,
-            profile,
+            opts,
             already_verified > 0,
             has_quarantine,
-            continue_on_error,
         )?;
         if has_quarantine {
             write_quarantine_manifest(&conn, &target)?;
@@ -374,11 +399,23 @@ fn replay(
     conn: &mut Connection,
     target: &Target,
     copy: bool,
-    profile: ExecutionProfile,
+    opts: &MigrateOptions,
     resuming: bool,
     has_quarantine: bool,
-    continue_on_error: bool,
 ) -> Result<()> {
+    let profile = opts.profile;
+    let continue_on_error = opts.continue_on_error;
+    let max_bps = opts.max_bandwidth_mbps.map(|m| m.saturating_mul(1_000_000));
+    let total_planned: i64 = conn.query_row(
+        "SELECT count(*) FROM entries WHERE output IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut processed_files: i64 = 0;
+    let mut copied_bytes: u64 = 0;
+    let started = Instant::now();
+    let mut last_report = Instant::now();
+
     let parts_list: Vec<(i64, String)> = {
         let mut parts = conn.prepare("SELECT id,path FROM parts ORDER BY id")?;
         let mapped = parts.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
@@ -392,13 +429,18 @@ fn replay(
     let batch_size = profile.batch_size();
 
     for (part_id, path) in parts_list {
-        let mut on_q = |_name: &str, _ord: u64, _reason: &str| -> Result<()> {
-            // Quarantine rows were already recorded during planning; skip during replay.
-            Ok(())
-        };
+        let mut on_q = |_name: &str, _ord: u64, _reason: &str| -> Result<()> { Ok(()) };
         let mut visitor = |e: source::Entry<'_>,
                            open: &mut source::ReaderOpener<'_>|
          -> Result<()> {
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                let _ = flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
+                bail!("migration cancelled by user");
+            }
             let (id, kind, size, sha, output, state): (
                 i64,
                 String,
@@ -428,13 +470,12 @@ fn replay(
                 return Ok(());
             }
 
-            // On resume, skip re-reading/decompressing entries already marked verified in SQLite
-            // as long as the destination regular file is still present with the exact planned size.
             if resuming
                 && state == "verified"
                 && let Some(ref rel) = output
                 && destination_matches_fast(&target.root, rel, expected_size)
             {
+                processed_files += 1;
                 return Ok(());
             }
 
@@ -448,11 +489,14 @@ fn replay(
                         expected_size,
                         &sha,
                         profile.per_file_dir_sync(),
+                        max_bps,
                     );
                     match pub_result {
                         Ok(Some(parent_dir)) => {
                             dirty_dirs.insert(parent_dir);
                             pending_verified.push(id);
+                            processed_files += 1;
+                            copied_bytes += expected_size;
                             if pending_verified.len() >= batch_size {
                                 flush_checkpoint(
                                     conn,
@@ -464,6 +508,7 @@ fn replay(
                         }
                         Ok(None) => {
                             pending_verified.push(id);
+                            processed_files += 1;
                             if pending_verified.len() >= batch_size {
                                 flush_checkpoint(
                                     conn,
@@ -490,6 +535,17 @@ fn replay(
                             }
                             return Err(err);
                         }
+                    }
+                    if opts.progress_stderr
+                        && (last_report.elapsed().as_millis() >= 500
+                            || processed_files == total_planned)
+                    {
+                        let secs = started.elapsed().as_secs_f64().max(0.001);
+                        let mb_s = (copied_bytes as f64 / 1_000_000.0) / secs;
+                        eprintln!(
+                            "[archiveferry] migrated {processed_files}/{total_planned} files ({mb_s:.2} MB/s)"
+                        );
+                        last_report = Instant::now();
                     }
                 } else {
                     ensure!(
@@ -543,7 +599,7 @@ pub(crate) fn publish(
     size: u64,
     sha: &str,
 ) -> Result<()> {
-    publish_internal(conn, target, relative, reader, size, sha, true)?;
+    publish_internal(conn, target, relative, reader, size, sha, true, None)?;
     Ok(())
 }
 
@@ -552,6 +608,7 @@ pub(crate) fn publish(
 ///
 /// Returns `Ok(Some(parent_dir))` when a new file was written and its parent directory
 /// should be synced before checkpointing, or `Ok(None)` if an identical file was already present.
+#[allow(clippy::too_many_arguments)]
 fn publish_internal(
     conn: &Connection,
     target: &Target,
@@ -560,6 +617,7 @@ fn publish_internal(
     size: u64,
     sha: &str,
     sync_dir_immediately: bool,
+    max_bytes_per_sec: Option<u64>,
 ) -> Result<Option<PathBuf>> {
     target.check()?;
     let path = paths::output(&target.root, relative, true)?;
@@ -593,7 +651,7 @@ fn publish_internal(
         .tempfile_in(parent)
         .context("creating destination staging file")?;
     ensure!(
-        content::stream(reader, size, &mut temp, false)?.sha == sha,
+        content::stream_throttled(reader, size, &mut temp, false, max_bytes_per_sec)?.sha == sha,
         "source changed during copy"
     );
     target
@@ -639,16 +697,22 @@ fn publish_internal(
 }
 
 pub fn verify(job: &Path) -> Result<()> {
+    verify_with_workers(job, 1)
+}
+
+/// Independently verify all planned destination files using a bounded pool of worker threads.
+pub fn verify_with_workers(job: &Path, workers: usize) -> Result<()> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
     let _destination_guard = target.lock_files(false)?;
-    let result = verify_entries(&mut conn, &target);
+    let workers = workers.clamp(1, 8);
+    let result = verify_entries(&mut conn, &target, workers);
     log_outcome(&conn, "verify", &result)?;
     result
 }
 
-fn verify_entries(conn: &mut Connection, target: &Target) -> Result<()> {
+fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Result<()> {
     let rows_data: Vec<(i64, String, u64, String)> = {
         let mut stmt =
             conn.prepare("SELECT id,output,size,sha FROM entries WHERE output IS NOT NULL")?;
@@ -665,21 +729,57 @@ fn verify_entries(conn: &mut Connection, target: &Target) -> Result<()> {
         out
     };
 
-    let mut failures = 0;
+    target.check()?;
     let mut updates: Vec<(i64, &'static str, Option<String>)> = Vec::with_capacity(rows_data.len());
-    for (id, relative, size, sha) in rows_data {
-        target.check()?;
-        let result = target.verify_file(&relative, size, &sha);
-        let error = result.err().map(|e| format!("{e:#}"));
-        let state = if error.is_some() {
-            failures += 1;
-            "failed"
-        } else {
-            "verified"
-        };
-        updates.push((id, state, error));
+    let mut failures = 0usize;
+
+    if workers <= 1 || rows_data.len() < 16 {
+        for (id, relative, size, sha) in rows_data {
+            target.check()?;
+            let result = target.verify_file(&relative, size, &sha);
+            let error = result.err().map(|e| format!("{e:#}"));
+            let state = if error.is_some() {
+                failures += 1;
+                "failed"
+            } else {
+                "verified"
+            };
+            updates.push((id, state, error));
+        }
+    } else {
+        let root = &target.root;
+        let chunk_size = rows_data.len().div_ceil(workers);
+        let chunk_results: Vec<Vec<(i64, &'static str, Option<String>)>> = thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in rows_data.chunks(chunk_size) {
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (id, relative, size, sha) in chunk {
+                        let res = paths::output(root, relative, false)
+                            .and_then(|p| check_file(&p, *size, sha));
+                        let err = res.err().map(|e| format!("{e:#}"));
+                        let state = if err.is_some() { "failed" } else { "verified" };
+                        local.push((*id, state, err));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("verify worker panicked"))
+                .collect()
+        });
+        for chunk in chunk_results {
+            for item in chunk {
+                if item.2.is_some() {
+                    failures += 1;
+                }
+                updates.push(item);
+            }
+        }
     }
 
+    target.check()?;
     let tx = conn.transaction()?;
     {
         let mut update = tx.prepare("UPDATE entries SET state=?,error=? WHERE id=?")?;

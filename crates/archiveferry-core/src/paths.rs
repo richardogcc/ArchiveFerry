@@ -62,11 +62,53 @@ pub fn identity(path: &Path) -> Result<String> {
         use std::os::unix::fs::MetadataExt;
         Ok(format!("{}:{}", m.dev(), m.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_identity(path, true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = m;
         bail!("destination identity is not yet validated on this OS")
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_identity(path: &Path, is_dir: bool) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let flags = if is_dir {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(
+        handle != INVALID_HANDLE_VALUE,
+        "unable to open Windows handle for destination identity"
+    );
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    ensure!(ok != 0, "GetFileInformationByHandle failed");
+    let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Ok(format!("win:{}:{index}", info.dwVolumeSerialNumber))
 }
 
 pub fn output(root: &Path, relative: &str, create: bool) -> Result<PathBuf> {

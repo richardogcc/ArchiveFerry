@@ -40,6 +40,12 @@ Workspace crates (Rust 2024 edition, pinned toolchain `1.96.0` in `rust-toolchai
   - `jpeg::exif_segment` validates baseline (`SOF0`) and progressive (`SOF2`) JPEGs with JFIF, `ICC_PROFILE`, `Adobe` APP14, and comments while rejecting pre-existing EXIF, XMP, unknown APP markers, and trailing Motion Photo payloads.
   - `restore_date` accepts ExifTool 12.x+, verifies EXIF readback, and proves bit-for-bit that removing the added EXIF segment reproduces the exact original JPEG bytes.
   - `export_xmp` generates XML-escaped normalized XMP sidecars under `Sidecars/` for any verified photo or video (including RAW, HEIC, Motion Photos, and videos) and registers them in `restorations` (schema v3) for `verify` and `sha256` manifests.
+- `crates/archiveferry-core/src/config.rs`
+  - Zero-dependency TOML-subset loader (`AppConfig`) supporting account, destination, template, profile, consolidate/quarantine/continue flags, workers, and bandwidth limits.
+- `crates/archiveferry-core/src/adapters/`
+  - `apple_photos.rs`: read-only `ApplePhotosAdapter` resolving `.photoslibrary/originals/` or `Masters/` without ever touching `Photos.sqlite`.
+  - `immich.rs`: `ImmichAdapter` and `push_job_to_immich` calling Immich's documented REST API (`/api/server/ping`, `/api/assets`, `/api/albums`) with `ARCHIVEFERRY_IMMICH_API_KEY` passed via stdin config (never CLI argv).
+  - `sftp.rs`: `SftpTarget` using OpenSSH `sftp` batch mode (key-based auth only, `.partial` + rename, explicit capability disclosure).
 - `crates/archiveferry-core/src/exiftool.rs`
   - Persistent `ExifToolSession` (`-stay_open True -@ -`, `-config ""`, UTF-8 filenames, 30 s per-command timeout, 512 KiB response cap, clean shutdown on `Drop`).
 - `crates/archiveferry-core/src/albums.rs`

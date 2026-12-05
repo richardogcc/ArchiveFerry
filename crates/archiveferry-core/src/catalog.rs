@@ -50,6 +50,70 @@ pub fn resolve(job: &Path, sidecar: i64, media: i64) -> Result<()> {
     Ok(())
 }
 
+/// Return all unresolved sidecar entries along with candidate media in the same source folder.
+/// Used by interactive CLI conflict resolution, the web UI and the Tauri desktop app.
+pub fn list_conflicts(job: &Path) -> Result<Value> {
+    let c = db(job)?;
+    let mut sidecars = Vec::new();
+    {
+        let mut stmt = c.prepare(
+            "SELECT id,path,relation,title,captured FROM entries
+             WHERE kind='sidecar' AND media_id IS NULL ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            sidecars.push((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ));
+        }
+    }
+    let mut media_all = Vec::new();
+    {
+        let mut stmt = c.prepare(
+            "SELECT m.id,m.path,m.kind,m.size,
+                    EXISTS(SELECT 1 FROM entries s WHERE s.media_id=m.id)
+             FROM entries m WHERE m.kind IN ('photo','video') ORDER BY m.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            media_all.push((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, bool>(4)?,
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    for (sid, spath, relation, title, captured) in sidecars {
+        let sdir = spath.rsplit_once('/').map_or("", |(d, _)| d);
+        let candidates: Vec<Value> = media_all
+            .iter()
+            .filter(|(_, mpath, _, _, occupied)| {
+                !occupied && mpath.rsplit_once('/').map_or("", |(d, _)| d) == sdir
+            })
+            .take(25)
+            .map(|(mid, mpath, mkind, msize, _)| {
+                json!({"media_id": mid, "path": mpath, "kind": mkind, "bytes": msize})
+            })
+            .collect();
+        out.push(json!({
+            "sidecar_id": sid,
+            "path": spath,
+            "relation": relation,
+            "title": title,
+            "capture_epoch_utc": captured,
+            "candidates": candidates
+        }));
+    }
+    Ok(json!({ "count": out.len(), "conflicts": out }))
+}
+
 fn read_json(c: &Connection, root: &Path, id: i64) -> Result<Value> {
     let (relative, size, sha): (String, i64, String) = c.query_row(
         "SELECT output,size,sha FROM entries WHERE id=?",

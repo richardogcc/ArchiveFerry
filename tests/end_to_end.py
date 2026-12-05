@@ -521,6 +521,128 @@ class Migration(unittest.TestCase):
         run("migrate", "--job", job2)
         run("verify", "--job", job2)
 
+    def test_config_parallel_verify_completions_apple_photos_and_exit_codes(self):
+        bundle = self.root / "Family.photoslibrary"
+        (bundle / "originals" / "0").mkdir(parents=True)
+        (bundle / "database").mkdir(parents=True)
+        (bundle / "database" / "Photos.sqlite").write_bytes(b"do-not-read")
+        for i in range(20):
+            (bundle / "originals" / "0" / f"P{i:02}.jpg").write_bytes(f"\xff\xd8\xff{i}".encode())
+
+        cfg = self.root / "ferry.toml"
+        cfg.write_text(
+            f'account = "apple-test"\n'
+            f'destination = "{self.dest}"\n'
+            f'template = "year-month"\n'
+            f'profile = "balanced"\n'
+            f'workers = 4\n'
+        )
+        run("--config", cfg, "plan", "--job", self.job, "--source", "apple-photos", bundle)
+        rows = self.rows()
+        # Only originals/ files inventoried; Photos.sqlite never touched
+        self.assertEqual(len([r for r in rows if r["kind"] == "photo"]), 20)
+        self.assertFalse(any("Photos.sqlite" in r["path"] for r in rows))
+        run("--config", cfg, "migrate", "--job", self.job, "--progress")
+        run("--config", cfg, "verify", "--job", self.job)
+
+        # Shell completions emit subcommands
+        comp = run("completions", "zsh")
+        self.assertIn("push-immich", comp)
+
+        # Corrupt one output and assert verification exit code 3
+        first_out = self.dest / next(r["output"] for r in rows if r["output"])
+        first_out.write_bytes(b"corrupted")
+        p = subprocess.run([CLI, "verify", "--job", self.job], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 3)
+
+    def test_conflicts_json_and_push_immich_over_local_http(self):
+        import http.server
+        import threading
+
+        (self.src / "Album").mkdir()
+        (self.src / "Album" / "pic.jpg").write_bytes(b"\xff\xd8\xffimmich-test")
+        (self.src / "Album" / "pic.jpg.json").write_text(json.dumps({
+            "title": "pic.jpg",
+            "photoTakenTime": {"timestamp": "946684800"},
+        }))
+        (self.src / "Album" / "metadata.json").write_text(json.dumps({
+            "title": "Summer",
+            "access": "protected",
+            "date": {"timestamp": "946684800"},
+        }))
+        (self.src / "Album" / "orphan.json").write_text(json.dumps({
+            "title": "missing.jpg",
+            "photoTakenTime": {"timestamp": "946684800"},
+        }))
+        self.plan(self.src)
+        conflicts = json.loads(self.action("conflicts"))
+        self.assertEqual(conflicts["count"], 1)
+        self.action("migrate")
+
+        received = {"pings": 0, "uploads": 0, "albums": 0, "api_keys": set()}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                received["api_keys"].add(self.headers.get("x-api-key"))
+                if self.path == "/api/server/ping":
+                    received["pings"] += 1
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"res":"pong"}')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                received["api_keys"].add(self.headers.get("x-api-key"))
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/api/assets":
+                    received["uploads"] += 1
+                    self.send_response(201)
+                    self.end_headers()
+                    self.wfile.write(b'{"id":"asset-1","status":"created"}')
+                elif self.path == "/api/albums":
+                    received["albums"] += 1
+                    self.send_response(201)
+                    self.end_headers()
+                    self.wfile.write(b'{"id":"album-1"}')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        try:
+            server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        except PermissionError:
+            self.skipTest("loopback socket bind restricted")
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            if not shutil.which("curl"):
+                self.skipTest("curl unavailable for Immich HTTP test")
+            env = dict(os.environ, ARCHIVEFERRY_IMMICH_API_KEY="test-local-token")
+            p = subprocess.run(
+                [CLI, "push-immich", "--job", str(self.job), "--url", f"http://127.0.0.1:{port}", "--create-albums"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if p.returncode != 0 and "Failed to connect to 127.0.0.1" in p.stderr:
+                self.skipTest("loopback outbound connect blocked by sandbox")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            res = json.loads(p.stdout)
+            self.assertEqual(res["uploaded"], 1)
+            self.assertEqual(res["albums_created"], 1)
+            self.assertEqual(received["pings"], 1)
+            self.assertEqual(received["api_keys"], {"test-local-token"})
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
