@@ -669,9 +669,102 @@ fn generate_ephemeral_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+async fn get_defaults(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = state.authorize(&headers, false) {
+        return e.into_response();
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let roots: Vec<Value> = state
+        .allowed_roots
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.file_name().and_then(|n| n.to_str()).unwrap_or("root"),
+                "path": r.to_string_lossy()
+            })
+        })
+        .collect();
+    Json(json!({
+        "state_root": state.state_root.to_string_lossy(),
+        "suggested_job": state.state_root.join(format!("migracion-{secs}")).to_string_lossy(),
+        "mounted_volumes": roots
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn get_browse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<BrowseQuery>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, false) {
+        return e.into_response();
+    }
+    let dir = match q.path.as_deref() {
+        Some(p) if !p.trim().is_empty() => match state.confine_existing(p) {
+            Ok(d) => d,
+            Err(e) => return e.into_response(),
+        },
+        _ => state.allowed_roots[0].clone(),
+    };
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for item in rd.flatten() {
+            let p = item.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            entries.push(json!({
+                "name": name,
+                "path": p.to_string_lossy(),
+                "is_dir": meta.is_dir(),
+                "bytes": if meta.is_file() { meta.len() } else { 0 }
+            }));
+        }
+    }
+    entries.sort_by(|a, b| {
+        let ad = a["is_dir"].as_bool().unwrap_or(false);
+        let bd = b["is_dir"].as_bool().unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        })
+    });
+    let parent = dir
+        .parent()
+        .filter(|p| state.allowed_roots.iter().any(|r| p.starts_with(r)))
+        .map(|p| p.to_string_lossy().into_owned());
+    Json(json!({
+        "current": dir.to_string_lossy(),
+        "parent": parent,
+        "entries": entries
+    }))
+    .into_response()
+}
+
 fn build_router(state: AppState, static_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .route("/api/defaults", get(get_defaults))
+        .route("/api/browse", get(get_browse))
         .route("/api/doctor", get(doctor))
         .route("/api/jobs", get(list_jobs))
         .route("/api/status", get(get_status))

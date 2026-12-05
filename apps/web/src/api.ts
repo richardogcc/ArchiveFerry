@@ -1,3 +1,31 @@
+export interface MountedVolume {
+  name: string;
+  path: string;
+  available_bytes?: number | null;
+}
+
+export interface DefaultsResponse {
+  home?: string;
+  state_root: string;
+  suggested_job: string;
+  suggested_destination?: string;
+  apple_photos_detected?: string | null;
+  mounted_volumes: MountedVolume[];
+}
+
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  bytes: number;
+}
+
+export interface BrowseResponse {
+  current: string;
+  parent: string | null;
+  entries: BrowseEntry[];
+}
+
 export interface JobStatusEnvelope {
   job: string;
   status: {
@@ -109,6 +137,23 @@ async function webFetch<T>(
 }
 
 export const api = {
+  defaults: (token: string) =>
+    isTauriDesktop()
+      ? tauriInvoke<DefaultsResponse>("cmd_defaults")
+      : webFetch<DefaultsResponse>("/api/defaults", token),
+
+  browse: (token: string, path?: string) =>
+    webFetch<BrowseResponse>(
+      `/api/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+      token
+    ),
+
+  pickFiles: (prompt?: string) => tauriInvoke<string[]>("cmd_pick_files", { prompt }),
+
+  pickFolder: (prompt?: string) => tauriInvoke<string | null>("cmd_pick_folder", { prompt }),
+
+  openFolder: (path: string) => tauriInvoke<void>("cmd_open_folder", { path }),
+
   doctor: (token: string) =>
     isTauriDesktop()
       ? tauriInvoke<Record<string, unknown>>("cmd_doctor")
@@ -116,7 +161,7 @@ export const api = {
 
   listJobs: (token: string) =>
     isTauriDesktop()
-      ? Promise.resolve({ jobs: [] as JobStatusEnvelope[] })
+      ? tauriInvoke<{ jobs: JobStatusEnvelope[] }>("cmd_list_jobs")
       : webFetch<{ jobs: JobStatusEnvelope[] }>("/api/jobs", token),
 
   plan: (token: string, req: PlanRequest) =>

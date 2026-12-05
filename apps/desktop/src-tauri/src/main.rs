@@ -8,16 +8,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
 struct DesktopState {
-    cancels: Mutex<HashMap<PathBuf, Arc<AtomicBool>>>,
+    cancels: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
+    tasks: Arc<Mutex<HashMap<PathBuf, Value>>>,
 }
 
 #[derive(Deserialize)]
@@ -42,10 +46,238 @@ fn err_str(e: impl std::fmt::Display) -> String {
     format!("{e:#}")
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_jobs_root() -> PathBuf {
+    let dir = home_dir().join("ArchiveFerry-jobs");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn suggested_job_path() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    default_jobs_root()
+        .join(format!("migracion-{secs}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn detect_mounted_volumes() -> Vec<Value> {
+    let mut volumes = Vec::new();
+    let scan_roots: &[&str] = if cfg!(target_os = "macos") {
+        &["/Volumes"]
+    } else if cfg!(target_os = "linux") {
+        &["/mnt", "/media"]
+    } else {
+        &[]
+    };
+    for root in scan_roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            // Skip macOS boot volume symlink ("Macintosh HD" -> "/")
+            if meta.is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let free = fs2::available_space(&p).ok();
+            volumes.push(json!({
+                "name": name,
+                "path": p.to_string_lossy(),
+                "available_bytes": free
+            }));
+        }
+    }
+    volumes
+}
+
+#[tauri::command]
+fn cmd_defaults() -> Value {
+    let jobs_root = default_jobs_root();
+    let home = home_dir();
+    let pictures = home.join("Pictures");
+    let apple_lib = pictures.join("Photos Library.photoslibrary");
+    json!({
+        "home": home.to_string_lossy(),
+        "state_root": jobs_root.to_string_lossy(),
+        "suggested_job": suggested_job_path(),
+        "suggested_destination": pictures.join("ArchiveFerry").to_string_lossy(),
+        "apple_photos_detected": apple_lib.is_dir().then(|| apple_lib.to_string_lossy().into_owned()),
+        "mounted_volumes": detect_mounted_volumes()
+    })
+}
+
+#[tauri::command]
+fn cmd_pick_files(prompt: Option<String>) -> Result<Vec<String>, String> {
+    let label = prompt.unwrap_or_else(|| "Select Google Takeout archives or media files".to_owned());
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = label.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "set chosen to choose file with prompt \"{escaped}\" with multiple selections allowed\n\
+             set out to \"\"\n\
+             repeat with f in chosen\n\
+               set out to out & (POSIX path of f) & linefeed\n\
+             end repeat\n\
+             return out"
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(err_str)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("-128") {
+                return Ok(Vec::new()); // User clicked Cancel
+            }
+            return Err(stderr.trim().to_owned());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().trim_end_matches('/').to_owned())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--multiple", "--separator=\n", "--title", &label])
+            .output()
+            .map_err(err_str)?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = label;
+        Err("Native file dialog unavailable on this OS; enter path manually".to_owned())
+    }
+}
+
+#[tauri::command]
+fn cmd_pick_folder(prompt: Option<String>) -> Result<Option<String>, String> {
+    let label = prompt.unwrap_or_else(|| "Select a folder".to_owned());
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = label.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("POSIX path of (choose folder with prompt \"{escaped}\")");
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(err_str)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("-128") {
+                return Ok(None); // User clicked Cancel
+            }
+            return Err(stderr.trim().to_owned());
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        if path.is_empty() {
+            Ok(Some("/".to_owned()))
+        } else {
+            Ok(Some(path))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title", &label])
+            .output()
+            .map_err(err_str)?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = label;
+        Err("Native folder dialog unavailable on this OS; enter path manually".to_owned())
+    }
+}
+
+#[tauri::command]
+fn cmd_open_folder(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err("Folder does not exist".to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(p).spawn().map_err(err_str)?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(p).spawn().map_err(err_str)?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer").arg(p).spawn().map_err(err_str)?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn cmd_list_jobs(state: tauri::State<'_, DesktopState>) -> Value {
+    let root = default_jobs_root();
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        paths.reverse();
+        for p in paths {
+            if p.join("inventory.sqlite").is_file()
+                && let Ok(st) = engine::status(&p)
+            {
+                let active = state
+                    .tasks
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&p).cloned());
+                items.push(json!({
+                    "job": p.to_string_lossy(),
+                    "status": st,
+                    "active_task": active
+                }));
+            }
+        }
+    }
+    json!({ "jobs": items })
+}
+
 #[tauri::command]
 fn cmd_doctor() -> Value {
     let tool = |bin: &str, arg: &str| {
-        std::process::Command::new(bin)
+        Command::new(bin)
             .arg(arg)
             .output()
             .ok()
@@ -86,8 +318,25 @@ fn cmd_plan(req: PlanRequest) -> Result<Value, String> {
     } else {
         raw_inputs
     };
-    let job = PathBuf::from(&req.job);
+    let job = if req.job.trim().is_empty() {
+        PathBuf::from(suggested_job_path())
+    } else {
+        PathBuf::from(&req.job)
+    };
+    if let Some(parent) = job.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
     let dest = PathBuf::from(&req.destination);
+    if !dest.exists() {
+        // Safely create a new destination subfolder if its parent already exists
+        // (avoids creating an unmounted /Volumes/<NAS> mountpoint by mistake).
+        let parent_ok = dest.parent().is_some_and(|p| p.is_dir() && p != Path::new("/Volumes"));
+        if parent_ok {
+            fs::create_dir(&dest).map_err(err_str)?;
+        }
+    }
     let prev = req
         .previous_job
         .as_deref()
@@ -107,14 +356,19 @@ fn cmd_plan(req: PlanRequest) -> Result<Value, String> {
     )
     .map_err(err_str)?;
     let status = engine::status(&job).map_err(err_str)?;
-    Ok(json!({ "job": job, "status": status }))
+    Ok(json!({ "job": job.to_string_lossy(), "status": status }))
 }
 
 #[tauri::command]
-fn cmd_status(job: String) -> Result<Value, String> {
+fn cmd_status(state: tauri::State<'_, DesktopState>, job: String) -> Result<Value, String> {
     let path = PathBuf::from(&job);
     let status = engine::status(&path).map_err(err_str)?;
-    Ok(json!({ "job": path, "status": status }))
+    let active = state
+        .tasks
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&path).cloned());
+    Ok(json!({ "job": path.to_string_lossy(), "status": status, "active_task": active }))
 }
 
 #[tauri::command]
@@ -135,18 +389,37 @@ fn cmd_migrate(
     if let Ok(mut map) = state.cancels.lock() {
         map.insert(path.clone(), cancel.clone());
     }
-    let opts = engine::MigrateOptions {
-        profile: prof,
-        continue_on_error,
-        max_bandwidth_mbps: None,
-        progress_stderr: false,
-        cancel: Some(cancel),
-    };
-    let res = engine::migrate_with_config(&path, &opts);
-    if let Ok(mut map) = state.cancels.lock() {
-        map.remove(&path);
+    if let Ok(mut tasks) = state.tasks.lock() {
+        tasks.insert(
+            path.clone(),
+            json!({"operation": "migrate", "state": "running"}),
+        );
     }
-    res.map_err(err_str)?;
+
+    let cancels_bg = state.cancels.clone();
+    let tasks_bg = state.tasks.clone();
+    let job_bg = path.clone();
+    std::thread::spawn(move || {
+        let opts = engine::MigrateOptions {
+            profile: prof,
+            continue_on_error,
+            max_bandwidth_mbps: None,
+            progress_stderr: false,
+            cancel: Some(cancel),
+        };
+        let res = engine::migrate_with_config(&job_bg, &opts);
+        let summary = match res {
+            Ok(()) => json!({"operation": "migrate", "state": "completed"}),
+            Err(e) => json!({"operation": "migrate", "state": "error", "error": format!("{e:#}")}),
+        };
+        if let Ok(mut map) = cancels_bg.lock() {
+            map.remove(&job_bg);
+        }
+        if let Ok(mut tasks) = tasks_bg.lock() {
+            tasks.insert(job_bg, summary);
+        }
+    });
+
     Ok(json!({ "started": true }))
 }
 
@@ -171,7 +444,7 @@ fn cmd_verify(job: String) -> Result<Value, String> {
     let path = PathBuf::from(&job);
     engine::verify_with_workers(&path, 2).map_err(err_str)?;
     let status = engine::status(&path).map_err(err_str)?;
-    Ok(json!({ "job": path, "status": status }))
+    Ok(json!({ "job": path.to_string_lossy(), "status": status }))
 }
 
 #[tauri::command]
@@ -233,6 +506,11 @@ fn main() {
     tauri::Builder::default()
         .manage(DesktopState::default())
         .invoke_handler(tauri::generate_handler![
+            cmd_defaults,
+            cmd_pick_files,
+            cmd_pick_folder,
+            cmd_open_folder,
+            cmd_list_jobs,
             cmd_doctor,
             cmd_plan,
             cmd_status,

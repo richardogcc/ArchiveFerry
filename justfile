@@ -14,6 +14,9 @@ web-build:
 desktop-check: web-build
     cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
 
+desktop: web-build
+    cargo run --release --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
 test:
     cargo test --workspace --locked
     cargo build --locked

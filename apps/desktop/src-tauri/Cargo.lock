@@ -72,6 +72,7 @@ name = "archiveferry-desktop"
 version = "0.1.0-alpha.3"
 dependencies = [
  "archiveferry-core",
+ "fs2",
  "serde",
  "serde_json",
  "tauri",
