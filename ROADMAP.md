@@ -1,0 +1,12 @@
+# Delivery gates
+
+| Phase | Acceptance evidence |
+|---|---|
+| 0. Design | Inspect upstream code and issue history, pin sources, define the data model and threat boundaries. |
+| 1. Local engine | Independently hash all regular files from directories, ZIP and TGZ. Persist an exact plan and replay after interruption. |
+| 2. Preservation | Preserve original evidence. Test indexed sidecar reconciliation, explicit ambiguities, metadata readback, duplicate policies and album relationships. |
+| 3. Reliability | Demonstrate incremental changes, stale input detection, fault recovery and bounded resource use at scale. |
+| 4. NAS | Validate mounts, space and identity on real hardware. Test SFTP and Docker separately. |
+| 5. Interfaces | Bilingual, accessible web and desktop workflows over the same engine, with authorization and confined filesystem access. |
+| 6. Adapters | Validate Immich API permissions, quotas, resume and album membership. Investigate additional sources. |
+| 7. Distribution | Verify dependency obligations, packages, SBOM, checksums, benchmark methodology, local release and supported targets. |

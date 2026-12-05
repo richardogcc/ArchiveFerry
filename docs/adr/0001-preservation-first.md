@@ -1,0 +1,3 @@
+# 0001. Preserve an entry independently of its content hash
+
+Accepted 2026-12-05. A Google export can repeat the same bytes across albums, or reuse a filename for entries with different metadata. Store input alias, part, internal path and member ordinal alongside the hashes. Keep each entry until an explicit policy can preserve all references when sharing output. Use SQLite on local storage for inventory and checkpoints. Verify a staged file before no-clobber publication and reread the published name before committing completion. A resumed job reconciles existing bytes. A single-process Rust core and CLI keep the first workflow independent of servers and external metadata tools. Defer parallel workers until measurements warrant their I/O cost.

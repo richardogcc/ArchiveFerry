@@ -1,0 +1,3 @@
+# Maintainer checkpoint
+
+2026-12-05. Initialized repository on main. Reviewed seven upstream projects with pinned source and issue references. No implementation at this checkpoint. The first acceptance test will migrate synthetic multipart ZIP, TGZ and directory input, reconcile output against SHA-256, interrupt and resume without overwriting existing bytes. Local macOS ARM64 available. Docker daemon unavailable at initial inspection. Real UGREEN equipment and authorization for using a personal media collection have not been established. Use synthetic data. Next: implement the planned file flow. See ROADMAP.md for later gates.

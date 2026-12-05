@@ -1,0 +1,14 @@
+/target/
+/dist/
+/work/
+.env*
+*.sqlite*
+*.db*
+*.partial
+.DS_Store
+/Imports/
+/Library/
+/Reports/
+*.zip
+*.tgz
+*.tar.gz
