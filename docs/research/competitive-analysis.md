@@ -93,3 +93,7 @@ No comparative measurements yet for memory, throughput, interruption recovery, s
 ## Name search
 
 GitHub repository-name search returned only this project; the exact crates.io API endpoint for archiveferry returned HTTP 404. These searches cover two namespaces on the consultation date. Trademark clearance and other registries remain open.
+
+## Paired storage experiment
+
+The first measured comparison used 1,000 distinct synthetic JPEGs with their original JSON files. Both tools produced byte-identical media for this fixture. The count of raw JSON documents preserved in the destination differed under the selected policies. See the [method, release digest, timings and limits](../../benchmarks/README.md).

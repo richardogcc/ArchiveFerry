@@ -18,3 +18,5 @@ Phase 2 now includes content-addressed exact consolidation, explicit sidecar rev
 The initial experimental CLI has a local packaging and prerelease gate. Full stable criteria remain open, particularly validated embedded metadata restoration, advanced reconciliation, real NAS testing and the two graphical interfaces.
 
 Verified embedded capture-date restoration is available for a narrow baseline JPEG profile. Broader EXIF/XMP/QuickTime fields and formats remain open. Local and Docker checks are the current validation scope.
+
+The package gate now validates SPDX documents and the local test matrix includes recovery from a full Docker volume. The 10,000-entry baseline and GPTH Neo experiment are documented under benchmarks. Next preservation gate: indexed candidate evidence for truncated names and normalized Unicode.

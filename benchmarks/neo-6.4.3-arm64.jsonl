@@ -1,0 +1,6 @@
+{"trial": 1, "tool": "archiveferry", "seconds": 0.0809, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 1000}
+{"trial": 1, "tool": "gpth_neo", "seconds": 1.7451, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 0}
+{"trial": 2, "tool": "gpth_neo", "seconds": 1.9538, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 0}
+{"trial": 2, "tool": "archiveferry", "seconds": 0.081, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 1000}
+{"trial": 3, "tool": "archiveferry", "seconds": 0.078, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 1000}
+{"trial": 3, "tool": "gpth_neo", "seconds": 1.8855, "media": 1000, "source_unchanged": true, "media_hashes_found": 1000, "sidecar_hashes_found": 0}

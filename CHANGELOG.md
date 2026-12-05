@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.1.0-alpha.3] - 2026-12-05
+
+### Fixed
+
+- Emit grammar-compliant SPDX identifiers and translate legacy Cargo license alternatives into SPDX expressions. Validate all platform SBOMs before publishing.
+
+### Added
+
+- Reproducible GPTH Neo comparison and Docker out-of-space recovery checks.
+
 ## [0.1.0-alpha.2] - 2026-12-05
 
 ### Added

@@ -40,6 +40,7 @@ def run(version):
         name=f"archiveferry-{version}-{folder.name}"
         expected={name+ext for ext in (".tar.gz",".platform.json",".spdx.json",".sha256")}
         require({f.name for f in folder.iterdir()}==expected,"Incomplete package directory")
+        subprocess.run(["pyspdxtools","-i",str(folder/(name+".spdx.json"))],check=True)
         manifest=json.loads((folder/(name+".platform.json")).read_text())
         require((manifest["commit"],manifest["version"],manifest["target"])==(commit,version,folder.name),"Manifest mismatch")
         with tarfile.open(folder/(name+".tar.gz")) as archive:

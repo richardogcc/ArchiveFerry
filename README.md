@@ -72,3 +72,5 @@ Run `just check`, `just test`, `just build` and `just audit` locally. The end-to
 Local maintainers can build and validate a host package with `just release-dry-run`. [Release procedure](docs/development/releasing.md)
 
 [Compatibility matrix](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
+
+[Measured preservation comparison and 10,000-entry storage test](benchmarks/README.md)

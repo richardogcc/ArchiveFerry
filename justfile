@@ -21,6 +21,7 @@ package:
     python3 scripts/package.py
 
 release-dry-run: check test audit package
+    python3 scripts/validate_sboms.py
 
 release version:
     just check

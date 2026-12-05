@@ -57,3 +57,5 @@ Para desinstalar usa `cargo uninstall archiveferry`. Conserva los trabajos para 
 Los mantenedores pueden crear y probar el paquete del equipo con `just release-dry-run`. [Procedimiento de publicación local](docs/development/releasing.md)
 
 [Matriz de compatibilidad](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
+
+[Comparación con GPTH Neo y prueba de almacenamiento con 10.000 entradas](benchmarks/README.md)

@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,7 +37,8 @@ def collect_dependencies(package, host, commit, version, date, archive_name):
                   "--target", host, "--prefix", "none", "--format", "{p}")
     selected = {tuple(line.split()[:2]) for line in tree.splitlines()}
     packages = [p for p in meta["packages"] if (p["name"], "v" + p["version"]) in selected]
-    ids = {p["id"]: "SPDXRef-" + p["name"] + "-" + p["version"] for p in packages}
+    ids = {p["id"]: "SPDXRef-" + re.sub(r"[^A-Za-z0-9.-]","-",p["name"]+"-"+p["version"]) for p in packages}
+    require(len(set(ids.values()))==len(packages),"Overlapping normalized SPDX identifiers")
     relationships = []
     inventory = []
     lock = __import__("tomllib").loads(Path("Cargo.lock").read_text())
@@ -45,7 +47,7 @@ def collect_dependencies(package, host, commit, version, date, archive_name):
         name, v = p["name"], p["version"]
         location = f"https://crates.io/api/v1/crates/{name}/{v}/download" if p["source"] else f"https://github.com/richardogcc/ArchiveFerry/tree/{commit}"
         info = {"SPDXID": ids[p["id"]], "name": name, "versionInfo": v, "downloadLocation": location,
-                "licenseDeclared": (p["license"] or "NOASSERTION").replace("MIT/Apache-2.0","MIT OR Apache-2.0"),
+                "licenseDeclared": (p["license"] or "NOASSERTION").replace("/", " OR "),
                 "licenseConcluded":"NOASSERTION","copyrightText":"NOASSERTION","filesAnalyzed":False}
         digest = hashes[(name,v)]
         if digest:

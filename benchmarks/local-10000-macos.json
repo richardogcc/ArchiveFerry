@@ -1,0 +1,1 @@
+{"files": 10000, "bytes_per_file": 1024, "compressed_bytes": 1488784, "os": "Darwin", "arch": "arm64", "version": "archiveferry 0.1.0-alpha.2", "plan_seconds": 0.238, "migrate_seconds": 114.557, "verify_seconds": 1.534, "verified_files": 10000, "peak_child_rss_bytes": 7847936}
