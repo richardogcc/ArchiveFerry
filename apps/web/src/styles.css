@@ -484,7 +484,108 @@ details.helper li {
 .progress-fill {
   height: 100%;
   background: linear-gradient(90deg, var(--brand), var(--brand-accent));
-  transition: width 0.35s ease;
+  transition: width 0.25s ease;
+}
+
+.progress-fill.indeterminate {
+  width: 38%;
+  animation: af-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes af-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.live-phase-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.35rem;
+}
+
+.live-phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--brand-accent);
+}
+
+.pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--brand-accent);
+  animation: af-pulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes af-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+.current-file-box {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.6rem 0.85rem;
+  margin: 0.75rem 0;
+  font-size: 0.82rem;
+}
+
+.current-file-box .cf-label {
+  color: var(--muted);
+  font-size: 0.74rem;
+  margin-bottom: 0.15rem;
+}
+
+.current-file-box .cf-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-log-wrap {
+  margin-top: 0.9rem;
+}
+
+.live-log-head {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 0.35rem;
+}
+
+.live-log {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.65rem 0.85rem;
+  height: 155px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--text);
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* Action cards in Done step */

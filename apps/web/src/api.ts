@@ -26,33 +26,61 @@ export interface BrowseResponse {
   entries: BrowseEntry[];
 }
 
+export interface LiveProgress {
+  phase: string;
+  current_item: string;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+  elapsed_seconds: number;
+  bytes_per_sec: number;
+  eta_seconds: number | null;
+  logs: string[];
+}
+
+export interface ActiveTaskInfo {
+  operation: "plan" | "migrate" | string;
+  state: "running" | "completed" | "error" | string;
+  error?: string | null;
+  progress?: LiveProgress;
+}
+
+export interface JobStatusData {
+  schema: number;
+  engine: string;
+  account: string;
+  plan_ready: boolean;
+  destination_available_bytes: number | null;
+  space_sufficient: boolean | null;
+  latest_event: string | null;
+  counts: {
+    entries: number;
+    planned_files: number;
+    source_bytes: number;
+    verified_files: number;
+    failed_files: number;
+    unresolved_sidecars: number;
+    zero_byte_media?: number;
+    quarantined_entries?: number;
+    physical_files: number;
+    planned_output_bytes: number;
+    shared_output_references: number;
+    derivative_records?: number;
+    verified_derivatives?: number;
+  };
+}
+
 export interface JobStatusEnvelope {
   job: string;
-  status: {
-    schema: number;
-    engine: string;
-    account: string;
-    plan_ready: boolean;
-    destination_available_bytes: number | null;
-    space_sufficient: boolean | null;
-    latest_event: string | null;
-    counts: {
-      entries: number;
-      planned_files: number;
-      source_bytes: number;
-      verified_files: number;
-      failed_files: number;
-      unresolved_sidecars: number;
-      zero_byte_media?: number;
-      quarantined_entries?: number;
-      physical_files: number;
-      planned_output_bytes: number;
-      shared_output_references: number;
-      derivative_records?: number;
-      verified_derivatives?: number;
-    };
-  };
-  active_task?: { operation: string; state: string; error?: string } | null;
+  status: JobStatusData | null;
+  active_task?: ActiveTaskInfo | null;
+}
+
+export interface PlanStartResponse {
+  job: string;
+  started?: boolean;
+  status?: JobStatusData | null;
 }
 
 export interface ConflictItem {
@@ -166,8 +194,8 @@ export const api = {
 
   plan: (token: string, req: PlanRequest) =>
     isTauriDesktop()
-      ? tauriInvoke<JobStatusEnvelope>("cmd_plan", { req })
-      : webFetch<JobStatusEnvelope>("/api/plan", token, "POST", req),
+      ? tauriInvoke<PlanStartResponse>("cmd_plan", { req })
+      : webFetch<PlanStartResponse>("/api/plan", token, "POST", req),
 
   status: (token: string, job: string) =>
     isTauriDesktop()

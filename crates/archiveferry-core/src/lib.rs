@@ -19,6 +19,8 @@ pub use inspect::inspect_job;
 mod jpeg;
 mod metadata;
 mod paths;
+pub mod progress;
+pub use progress::ProgressTracker;
 mod reconcile;
 pub use reconcile::LayoutTemplate;
 mod reporting;
@@ -39,21 +41,27 @@ use crate::{
     reconcile::TakeoutMetadataReconciler,
     source::LocalSourceAdapter,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::json;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Configuration options for creating a persistent migration plan.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PlanOptions<'a> {
     pub consolidate_exact: bool,
     pub template: LayoutTemplate,
     pub quarantine_errors: bool,
     pub previous_job: Option<&'a Path>,
+    pub progress: Option<Arc<ProgressTracker>>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 pub(crate) fn db(job: &Path) -> Result<Connection> {
@@ -204,16 +212,44 @@ fn inventory(
     let reconciler = TakeoutMetadataReconciler;
 
     let tx = conn.transaction()?;
-    for path in roots {
+    if let Some(ref p) = options.progress {
+        p.set_phase("scanning");
+        p.log(format!("Scanning {} input source(s)...", roots.len()));
+    }
+    for (part_idx, path) in roots.iter().enumerate() {
         let part = path.to_str().context("invalid root")?;
+        if let Some(ref p) = options.progress {
+            let label = path.file_name().and_then(|n| n.to_str()).unwrap_or(part);
+            p.log(format!(
+                "Reading source {}/{}: {label}",
+                part_idx + 1,
+                roots.len()
+            ));
+        }
         tx.execute("INSERT INTO parts(path) VALUES(?)", [part])?;
         let part_id = tx.last_insert_rowid();
         let mut insert = tx.prepare_cached(
             "INSERT INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,target,title,captured,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?;
+        let progress_ref = options.progress.as_deref();
+        let cancel_ref = options.cancel.as_deref();
         let mut record_entry = |e: source::Entry<'_>, reader: &mut dyn io::Read| -> Result<()> {
+            if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                bail!("plan cancelled by user");
+            }
+            if let Some(p) = progress_ref {
+                p.set_current(e.name);
+            }
             let by_ext = metadata::category(e.name);
-            let digest = content::stream(reader, e.size, &mut io::sink(), by_ext == "json")?;
+            let digest = content::stream_controlled(
+                reader,
+                e.size,
+                &mut io::sink(),
+                by_ext == "json",
+                None,
+                progress_ref,
+                cancel_ref,
+            )?;
             let inspection = inspector.classify(e.name, &digest.prefix, e.size);
             let sidecar = (inspection.category == "json" && !e.directory)
                 .then(|| metadata_provider.parse_sidecar(e.name, &digest.json));
@@ -241,6 +277,12 @@ fn inventory(
                 sidecar.as_ref().and_then(|s| s.captured_epoch_utc),
                 Option::<String>::None
             ])?;
+            if let Some(p) = progress_ref {
+                let n = p.inc_files(1);
+                if n.is_multiple_of(250) {
+                    p.log(format!("Indexed {n} entries so far..."));
+                }
+            }
             Ok(())
         };
 
@@ -249,6 +291,9 @@ fn inventory(
                 "INSERT OR IGNORE INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,error) VALUES(?,?,?,'quarantine',0,'','',NULL,'quarantine',?)",
             )?;
             let mut on_q = |q_path: &str, ordinal: u64, reason: &str| -> Result<()> {
+                if let Some(p) = progress_ref {
+                    p.log(format!("Quarantined {q_path}: {reason}"));
+                }
                 insert_q.execute(params![part_id, q_path, i64::try_from(ordinal)?, reason])?;
                 Ok(())
             };
@@ -261,7 +306,14 @@ fn inventory(
         }
     }
 
+    if let Some(ref p) = options.progress {
+        p.set_phase("reconciling");
+        p.set_current("");
+    }
     let summary = reconciler.reconcile(&tx)?;
+    if let Some(ref p) = options.progress {
+        p.set_phase("assigning-layout");
+    }
     reconcile::assign_outputs(&tx, account, options.consolidate_exact, options.template)?;
 
     if let Some(prev) = options.previous_job {

@@ -1,7 +1,9 @@
 use crate::{
     content,
     contracts::{AuditLogger, DestinationAdapter, DestinationCapabilities, IntegrityVerifier},
-    db, lock, paths, source,
+    db, lock, paths,
+    progress::ProgressTracker,
+    source,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
@@ -26,6 +28,7 @@ pub struct MigrateOptions {
     pub max_bandwidth_mbps: Option<u64>,
     pub progress_stderr: bool,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub progress: Option<Arc<ProgressTracker>>,
 }
 
 /// Resource and checkpoint batching profile for migration execution.
@@ -411,6 +414,23 @@ fn replay(
         [],
         |r| r.get(0),
     )?;
+    let total_bytes: i64 = conn.query_row(
+        "SELECT coalesce(sum(size),0) FROM entries WHERE output IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    if let Some(ref p) = opts.progress {
+        p.reset_done();
+        p.set_totals(
+            u64::try_from(total_planned).unwrap_or(0),
+            u64::try_from(total_bytes).unwrap_or(0),
+        );
+        if copy {
+            p.set_phase("copying-and-verifying");
+        } else {
+            p.set_phase("preflight-check");
+        }
+    }
     let mut processed_files: i64 = 0;
     let mut copied_bytes: u64 = 0;
     let started = Instant::now();
@@ -476,7 +496,15 @@ fn replay(
                 && destination_matches_fast(&target.root, rel, expected_size)
             {
                 processed_files += 1;
+                if let Some(ref p) = opts.progress {
+                    p.inc_files(1);
+                    p.inc_bytes(expected_size);
+                }
                 return Ok(());
+            }
+
+            if let Some(ref p) = opts.progress {
+                p.set_current(e.name);
             }
 
             open(&mut |reader| {
@@ -490,6 +518,8 @@ fn replay(
                         &sha,
                         profile.per_file_dir_sync(),
                         max_bps,
+                        opts.progress.as_deref(),
+                        opts.cancel.as_deref(),
                     );
                     match pub_result {
                         Ok(Some(parent_dir)) => {
@@ -497,6 +527,12 @@ fn replay(
                             pending_verified.push(id);
                             processed_files += 1;
                             copied_bytes += expected_size;
+                            if let Some(ref p) = opts.progress {
+                                let n = p.inc_files(1);
+                                if n.is_multiple_of(200) {
+                                    p.log(format!("Copied & verified {n}/{total_planned} files"));
+                                }
+                            }
                             if pending_verified.len() >= batch_size {
                                 flush_checkpoint(
                                     conn,
@@ -509,6 +545,10 @@ fn replay(
                         Ok(None) => {
                             pending_verified.push(id);
                             processed_files += 1;
+                            if let Some(ref p) = opts.progress {
+                                p.inc_files(1);
+                                p.inc_bytes(expected_size);
+                            }
                             if pending_verified.len() >= batch_size {
                                 flush_checkpoint(
                                     conn,
@@ -530,6 +570,9 @@ fn replay(
                                 params![format!("{err:#}"), id],
                             )?;
                             failed_count += 1;
+                            if let Some(ref p) = opts.progress {
+                                p.log(format!("Error on {}: {err:#}", e.name));
+                            }
                             if continue_on_error {
                                 return Ok(());
                             }
@@ -549,9 +592,21 @@ fn replay(
                     }
                 } else {
                     ensure!(
-                        content::stream(reader, expected_size, &mut io::sink(), false)?.sha == sha,
+                        content::stream_controlled(
+                            reader,
+                            expected_size,
+                            &mut io::sink(),
+                            false,
+                            None,
+                            opts.progress.as_deref(),
+                            opts.cancel.as_deref(),
+                        )?
+                        .sha == sha,
                         "source digest changed; create a fresh plan"
                     );
+                    if let Some(ref p) = opts.progress {
+                        p.inc_files(1);
+                    }
                 }
                 Ok(())
             })
@@ -599,7 +654,9 @@ pub(crate) fn publish(
     size: u64,
     sha: &str,
 ) -> Result<()> {
-    publish_internal(conn, target, relative, reader, size, sha, true, None)?;
+    publish_internal(
+        conn, target, relative, reader, size, sha, true, None, None, None,
+    )?;
     Ok(())
 }
 
@@ -618,6 +675,8 @@ fn publish_internal(
     sha: &str,
     sync_dir_immediately: bool,
     max_bytes_per_sec: Option<u64>,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<PathBuf>> {
     target.check()?;
     let path = paths::output(&target.root, relative, true)?;
@@ -626,7 +685,16 @@ fn publish_internal(
             ensure!(meta.is_file(), "existing output is not regular");
             if check_file(&path, size, sha).is_ok() {
                 ensure!(
-                    content::stream(reader, size, &mut io::sink(), false)?.sha == sha,
+                    content::stream_controlled(
+                        reader,
+                        size,
+                        &mut io::sink(),
+                        false,
+                        None,
+                        None,
+                        cancel
+                    )?
+                    .sha == sha,
                     "source changed during replay"
                 );
                 crate::exclusive::finish(conn, relative)?;
@@ -651,7 +719,16 @@ fn publish_internal(
         .tempfile_in(parent)
         .context("creating destination staging file")?;
     ensure!(
-        content::stream_throttled(reader, size, &mut temp, false, max_bytes_per_sec)?.sha == sha,
+        content::stream_controlled(
+            reader,
+            size,
+            &mut temp,
+            false,
+            max_bytes_per_sec,
+            progress,
+            cancel
+        )?
+        .sha == sha,
         "source changed during copy"
     );
     target

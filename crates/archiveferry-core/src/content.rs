@@ -1,7 +1,9 @@
-use anyhow::{Result, ensure};
+use crate::progress::ProgressTracker;
+use anyhow::{Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -19,15 +21,17 @@ pub fn stream(
     out: &mut dyn Write,
     capture: bool,
 ) -> Result<Content> {
-    stream_throttled(input, size, out, capture, None)
+    stream_controlled(input, size, out, capture, None, None, None)
 }
 
-pub fn stream_throttled(
+pub fn stream_controlled(
     input: &mut dyn Read,
     size: u64,
     out: &mut dyn Write,
     capture: bool,
     max_bytes_per_sec: Option<u64>,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Content> {
     let mut sha = Sha256::new();
     let mut blake = blake3::Hasher::new();
@@ -37,6 +41,9 @@ pub fn stream_throttled(
     let mut buf = [0; 64 * 1024];
     let started = Instant::now();
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("operation cancelled by user");
+        }
         let n = input.read(&mut buf)?;
         if n == 0 {
             break;
@@ -48,6 +55,9 @@ pub fn stream_throttled(
         sha.update(chunk);
         blake.update(chunk);
         out.write_all(chunk)?;
+        if let Some(p) = progress {
+            p.inc_bytes(n as u64);
+        }
         if capture && size <= 1024 * 1024 {
             json.extend_from_slice(chunk);
         }

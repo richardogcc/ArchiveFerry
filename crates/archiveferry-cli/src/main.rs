@@ -528,6 +528,8 @@ fn run() -> Result<()> {
                     template: layout,
                     quarantine_errors: quarantine,
                     previous_job: previous_job.as_deref(),
+                    progress: None,
+                    cancel: None,
                 },
             )?;
             println!("{}", engine::status(&job)?);
@@ -552,6 +554,7 @@ fn run() -> Result<()> {
                 max_bandwidth_mbps: max_bandwidth_mbps.or(cfg.max_bandwidth_mbps),
                 progress_stderr: progress,
                 cancel: None,
+                progress: None,
             };
             engine::migrate_with_config(&job, &opts)?;
             println!("{}", engine::status(&job)?);

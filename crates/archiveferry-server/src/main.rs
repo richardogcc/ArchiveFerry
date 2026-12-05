@@ -49,13 +49,31 @@ struct Args {
     static_dir: Option<PathBuf>,
 }
 
+struct ActiveRun {
+    operation: String,
+    state: String,
+    error: Option<String>,
+    progress: Arc<engine::ProgressTracker>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ActiveRun {
+    fn to_json(&self) -> Value {
+        json!({
+            "operation": self.operation,
+            "state": self.state,
+            "error": self.error,
+            "progress": self.progress.snapshot()
+        })
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     token: String,
     allowed_roots: Vec<PathBuf>,
     state_root: PathBuf,
-    active_cancels: Arc<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>>,
-    active_tasks: Arc<Mutex<HashMap<PathBuf, Value>>>,
+    runs: Arc<Mutex<HashMap<PathBuf, ActiveRun>>>,
 }
 
 impl AppState {
@@ -209,10 +227,10 @@ async fn list_jobs(State(state): State<AppState>, headers: HeaderMap) -> Respons
                 && let Ok(st) = engine::status(&p)
             {
                 let active = state
-                    .active_tasks
+                    .runs
                     .lock()
                     .ok()
-                    .and_then(|m| m.get(&p).cloned());
+                    .and_then(|m| m.get(&p).map(ActiveRun::to_json));
                 jobs.push(json!({
                     "job": p,
                     "status": st,
@@ -237,19 +255,23 @@ async fn get_status(
     if let Err(e) = state.authorize(&headers, false) {
         return e.into_response();
     }
-    let job = match state.confine_existing(&q.job) {
+    let job = match state
+        .confine_existing(&q.job)
+        .or_else(|_| state.confine_new_job(&q.job))
+    {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
     let active = state
-        .active_tasks
+        .runs
         .lock()
         .ok()
-        .and_then(|m| m.get(&job).cloned());
-    match engine::status(&job) {
-        Ok(st) => Json(json!({"job": job, "status": st, "active_task": active})).into_response(),
-        Err(e) => api_err(e).into_response(),
+        .and_then(|m| m.get(&job).map(ActiveRun::to_json));
+    let status = engine::status(&job).ok();
+    if status.is_none() && active.is_none() {
+        return api_err(anyhow::anyhow!("job not found")).into_response();
     }
+    Json(json!({"job": job, "status": status, "active_task": active})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -278,9 +300,32 @@ async fn post_plan(
     if let Err(e) = state.authorize(&headers, true) {
         return e.into_response();
     }
-    let job = match state.confine_new_job(&body.job) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
+    let job = {
+        let requested = if body.job.trim().is_empty() {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            state
+                .state_root
+                .join(format!("migracion-{secs}"))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            body.job.clone()
+        };
+        let mut candidate = match state.confine_new_job(&requested) {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
+        if candidate.exists() {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            candidate = state.state_root.join(format!("migracion-{secs}"));
+        }
+        candidate
     };
     let dest = match state.confine_existing(&body.destination) {
         Ok(p) => p,
@@ -313,36 +358,74 @@ async fn post_plan(
         }
     };
 
-    let res = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let final_inputs = if body.source_kind.as_deref() == Some("apple-photos") {
-            inputs
-                .iter()
-                .map(|p| engine::adapters::apple_photos::ApplePhotosAdapter::resolve_media_root(p))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            inputs
-        };
-        engine::plan_with_config(
-            &job,
-            &dest,
-            &final_inputs,
-            &body.account,
-            &engine::PlanOptions {
-                consolidate_exact: body.consolidate_exact,
-                template,
-                quarantine_errors: body.quarantine_errors,
-                previous_job: prev.as_deref(),
+    let progress = Arc::new(engine::ProgressTracker::new("starting"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut runs = state.runs.lock().unwrap();
+        runs.insert(
+            job.clone(),
+            ActiveRun {
+                operation: "plan".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
             },
-        )?;
-        Ok(json!({ "job": job, "status": engine::status(&job)? }))
-    })
-    .await;
-
-    match res {
-        Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(e)) => api_err(e).into_response(),
-        Err(e) => api_err(e.into()).into_response(),
+        );
     }
+
+    let state_bg = state.clone();
+    let job_bg = job.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = (|| -> Result<()> {
+            let final_inputs = if body.source_kind.as_deref() == Some("apple-photos") {
+                inputs
+                    .iter()
+                    .map(|p| {
+                        engine::adapters::apple_photos::ApplePhotosAdapter::resolve_media_root(p)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                inputs
+            };
+            engine::plan_with_config(
+                &job_bg,
+                &dest,
+                &final_inputs,
+                &body.account,
+                &engine::PlanOptions {
+                    consolidate_exact: body.consolidate_exact,
+                    template,
+                    quarantine_errors: body.quarantine_errors,
+                    previous_job: prev.as_deref(),
+                    progress: Some(progress.clone()),
+                    cancel: Some(cancel),
+                },
+            )
+        })();
+        if let Ok(mut runs) = state_bg.runs.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match outcome {
+                Ok(()) => {
+                    run.state = "completed".to_owned();
+                    run.progress.set_phase("completed");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "job": job, "started": true })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -380,16 +463,19 @@ async fn post_migrate(
                 .into_response();
         }
     };
+    let progress = Arc::new(engine::ProgressTracker::new("preflight-check"));
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut cancels = state.active_cancels.lock().unwrap();
-        cancels.insert(job.clone(), cancel.clone());
-    }
-    {
-        let mut tasks = state.active_tasks.lock().unwrap();
-        tasks.insert(
+        let mut runs = state.runs.lock().unwrap();
+        runs.insert(
             job.clone(),
-            json!({"operation": "migrate", "state": "running"}),
+            ActiveRun {
+                operation: "migrate".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            },
         );
     }
 
@@ -402,17 +488,24 @@ async fn post_migrate(
             max_bandwidth_mbps: body.max_bandwidth_mbps,
             progress_stderr: false,
             cancel: Some(cancel),
+            progress: Some(progress.clone()),
         };
         let outcome = engine::migrate_with_config(&job_bg, &opts);
-        let summary = match outcome {
-            Ok(()) => json!({"operation": "migrate", "state": "completed"}),
-            Err(e) => json!({"operation": "migrate", "state": "error", "error": format!("{e:#}")}),
-        };
-        if let Ok(mut cancels) = state_bg.active_cancels.lock() {
-            cancels.remove(&job_bg);
-        }
-        if let Ok(mut tasks) = state_bg.active_tasks.lock() {
-            tasks.insert(job_bg, summary);
+        if let Ok(mut runs) = state_bg.runs.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match outcome {
+                Ok(()) => {
+                    run.state = "completed".to_owned();
+                    run.progress.set_phase("completed");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
         }
     });
 
@@ -436,18 +529,23 @@ async fn post_cancel(
     if let Err(e) = state.authorize(&headers, true) {
         return e.into_response();
     }
-    let job = match state.confine_existing(&body.job) {
+    let job = match state
+        .confine_existing(&body.job)
+        .or_else(|_| state.confine_new_job(&body.job))
+    {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
     let signalled = state
-        .active_cancels
+        .runs
         .lock()
         .ok()
-        .and_then(|m| m.get(&job).cloned())
-        .map(|flag| {
-            flag.store(true, Ordering::Relaxed);
-            true
+        .and_then(|m| {
+            m.get(&job).map(|run| {
+                run.cancel.store(true, Ordering::Relaxed);
+                run.progress.log("Cancellation requested by user...");
+                true
+            })
         })
         .unwrap_or(false);
     Json(json!({"job": job, "cancel_requested": signalled})).into_response()
@@ -829,8 +927,7 @@ async fn main() -> Result<()> {
         token,
         allowed_roots,
         state_root,
-        active_cancels: Arc::new(Mutex::new(HashMap::new())),
-        active_tasks: Arc::new(Mutex::new(HashMap::new())),
+        runs: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = build_router(state, args.static_dir.as_deref());
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
@@ -859,8 +956,7 @@ mod tests {
             token: "a".repeat(32),
             allowed_roots: vec![allowed_canon.clone()],
             state_root: allowed_canon.clone(),
-            active_cancels: Arc::new(Mutex::new(HashMap::new())),
-            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            runs: Arc::new(Mutex::new(HashMap::new())),
         };
         assert!(state.confine_existing(allowed.to_str().unwrap()).is_ok());
         assert!(state.confine_existing(outside.to_str().unwrap()).is_err());
@@ -883,8 +979,7 @@ mod tests {
             token: "b".repeat(32),
             allowed_roots: vec![],
             state_root: PathBuf::new(),
-            active_cancels: Arc::new(Mutex::new(HashMap::new())),
-            active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            runs: Arc::new(Mutex::new(HashMap::new())),
         };
         let empty = HeaderMap::new();
         assert!(state.authorize(&empty, false).is_err());

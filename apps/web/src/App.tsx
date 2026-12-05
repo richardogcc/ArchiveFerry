@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   api,
   ConflictItem,
   DefaultsResponse,
   isTauriDesktop,
-  JobStatusEnvelope
+  JobStatusEnvelope,
+  LiveProgress
 } from "./api";
 import { Lang, STRINGS } from "./i18n";
 import { PathPicker } from "./PathPicker";
@@ -22,6 +23,134 @@ function formatBytes(n: number | null | undefined): string {
     i++;
   }
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function formatDuration(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return "—";
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return `${m}m ${String(remS).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return `${h}h ${String(remM).padStart(2, "0")}m`;
+}
+
+function phaseLabel(phase: string | undefined, t: Record<string, string>): string {
+  switch (phase) {
+    case "starting":
+      return t.phaseStarting;
+    case "scanning":
+      return t.phaseScanning;
+    case "reconciling":
+      return t.phaseReconciling;
+    case "assigning-layout":
+      return t.phaseLayout;
+    case "preflight-check":
+      return t.phasePreflight;
+    case "copying-and-verifying":
+      return t.phaseCopying;
+    case "completed":
+      return t.phaseCompleted;
+    default:
+      return phase || t.phaseStarting;
+  }
+}
+
+function LiveProgressPanel({
+  progress,
+  pct,
+  indeterminate,
+  filesLabel,
+  t
+}: {
+  progress?: LiveProgress;
+  pct: number;
+  indeterminate: boolean;
+  filesLabel: string;
+  t: Record<string, string>;
+}) {
+  const logRef = useRef<HTMLPreElement | null>(null);
+  const logs = progress?.logs ?? [];
+
+  useEffect(() => {
+    if (logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
+  }, [logs.length]);
+
+  const bytesDone = progress?.bytes_done ?? 0;
+  const bytesTotal = progress?.bytes_total ?? 0;
+  const speed = progress?.bytes_per_sec ?? 0;
+
+  return (
+    <div>
+      <div className="live-phase-row">
+        <span className="live-phase-pill">
+          <span className="pulse-dot" />
+          <span>{phaseLabel(progress?.phase, t)}</span>
+        </span>
+        {!indeterminate && <strong>{pct}%</strong>}
+      </div>
+
+      <div className="progress-track" aria-label="Progress">
+        <div
+          className={`progress-fill ${indeterminate ? "indeterminate" : ""}`}
+          style={indeterminate ? undefined : { width: `${pct}%` }}
+        />
+      </div>
+
+      <div className="stat-grid" style={{ marginTop: "0.9rem" }}>
+        <div className="stat">
+          <div className="s-label">{t.liveFiles}</div>
+          <div className="s-val" style={{ fontSize: "1.15rem" }}>
+            {filesLabel}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="s-label">{t.liveData}</div>
+          <div className="s-val" style={{ fontSize: "1.15rem" }}>
+            {bytesTotal > 0
+              ? `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)}`
+              : formatBytes(bytesDone)}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="s-label">{t.liveSpeed}</div>
+          <div className="s-val" style={{ fontSize: "1.15rem" }}>
+            {speed > 0 ? `${formatBytes(speed)}/s` : "—"}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="s-label">
+            {progress?.eta_seconds != null ? t.liveEta : t.liveElapsed}
+          </div>
+          <div className="s-val" style={{ fontSize: "1.15rem" }}>
+            {progress?.eta_seconds != null
+              ? formatDuration(progress.eta_seconds)
+              : formatDuration(progress?.elapsed_seconds ?? 0)}
+          </div>
+        </div>
+      </div>
+
+      {progress?.current_item && (
+        <div className="current-file-box">
+          <div className="cf-label">{t.liveCurrentFile}</div>
+          <div className="cf-path" title={progress.current_item}>
+            {progress.current_item}
+          </div>
+        </div>
+      )}
+
+      <div className="live-log-wrap">
+        <div className="live-log-head">{t.liveLogTitle}</div>
+        <pre ref={logRef} className="live-log">
+          {logs.length > 0 ? logs.join("\n") : t.liveWaitingLog}
+        </pre>
+      </div>
+    </div>
+  );
 }
 
 function baseName(p: string): string {
@@ -111,30 +240,68 @@ export function App() {
     void loadEnvironment(token);
   }, [token]);
 
-  // Live polling while a migration is actively running on Step 4
-  const isRunning = statusEnv?.active_task?.state === "running";
+  // Live polling while either planning (`plan`) or copying (`migrate`) is actively running
+  const activeTask = statusEnv?.active_task ?? null;
+  const isRunning = activeTask?.state === "running";
+  const isPlanning = isRunning && activeTask?.operation === "plan";
+  const isMigrating = isRunning && activeTask?.operation === "migrate";
+
   useEffect(() => {
     if (!isRunning || !job) return;
-    const timer = setInterval(async () => {
+    let cancelled = false;
+    const poll = async () => {
       try {
         const next = await api.status(token, job);
+        if (cancelled) return;
         setStatusEnv(next);
-        const taskState = next.active_task?.state;
-        if (taskState === "completed") {
-          setNotice({ kind: "ok", text: t.s5Title });
-          setStep(5);
-          void loadEnvironment(token);
-        } else if (taskState === "error") {
-          setNotice({
-            kind: "err",
-            text: next.active_task?.error ?? "Migration stopped with an error."
-          });
+        const task = next.active_task;
+        if (!task || task.state === "running") return;
+
+        if (task.operation === "plan") {
+          if (task.state === "completed") {
+            setStep(3);
+            try {
+              const c = await api.conflicts(token, job);
+              if (!cancelled) setConflicts(c.conflicts);
+            } catch {
+              if (!cancelled) setConflicts([]);
+            }
+            void loadEnvironment(token);
+          } else if (task.state === "error") {
+            const errText = task.error ?? "Analysis stopped with an error.";
+            const userCancelled = errText.toLowerCase().includes("cancelled by user");
+            setNotice({
+              kind: userCancelled ? "warn" : "err",
+              text: userCancelled ? t.cancelledMsg : errText
+            });
+            if (defaults?.state_root) {
+              const secs = Math.floor(Date.now() / 1000);
+              setJob(`${defaults.state_root}/migracion-${secs}`);
+            }
+          }
+        } else if (task.operation === "migrate") {
+          if (task.state === "completed") {
+            setNotice({ kind: "ok", text: t.s5Title });
+            setStep(5);
+            void loadEnvironment(token);
+          } else if (task.state === "error") {
+            const errText = task.error ?? "Migration stopped with an error.";
+            const userCancelled = errText.toLowerCase().includes("cancelled by user");
+            setNotice({
+              kind: userCancelled ? "warn" : "err",
+              text: userCancelled ? t.pauseSafeNote : errText
+            });
+          }
         }
       } catch {
         // transient poll error ignored
       }
-    }, 650);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(() => void poll(), 400);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [isRunning, job, token]);
 
   const saveToken = (v: string) => {
@@ -226,16 +393,31 @@ export function App() {
     );
     if (res) {
       setJob(res.job);
-      setStatusEnv(res);
-      setStep(3);
-      try {
-        const c = await api.conflicts(token, res.job);
-        setConflicts(c.conflicts);
-      } catch {
-        setConflicts([]);
-      }
-      void loadEnvironment(token);
+      setStatusEnv({
+        job: res.job,
+        status: res.status ?? null,
+        active_task: {
+          operation: "plan",
+          state: "running",
+          progress: {
+            phase: "starting",
+            current_item: "",
+            files_done: 0,
+            files_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            elapsed_seconds: 0,
+            bytes_per_sec: 0,
+            eta_seconds: null,
+            logs: []
+          }
+        }
+      });
     }
+  };
+
+  const handleCancelPlan = async () => {
+    await runAction(() => api.cancel(token, job), t.cancellingMsg);
   };
 
   const handleResolveConflict = async (sidecar: number, media: number) => {
@@ -280,10 +462,10 @@ export function App() {
     setJob(entry.job);
     setStatusEnv(entry);
     setView("wizard");
-    const c = entry.status.counts;
-    if (c.planned_files > 0 && c.verified_files >= c.planned_files && c.failed_files === 0) {
+    const c = entry.status?.counts;
+    if (c && c.planned_files > 0 && c.verified_files >= c.planned_files && c.failed_files === 0) {
       setStep(5);
-    } else if (c.verified_files > 0 || entry.active_task?.state === "running") {
+    } else if ((c && c.verified_files > 0) || entry.active_task?.state === "running") {
       setStep(4);
     } else {
       setStep(3);
@@ -359,11 +541,17 @@ export function App() {
     });
   };
 
-  const counts = statusEnv?.status.counts;
-  const pct =
-    counts && counts.planned_files > 0
-      ? Math.min(100, Math.round((counts.verified_files / counts.planned_files) * 100))
-      : 0;
+  const counts = statusEnv?.status?.counts;
+  const liveProgress = activeTask?.progress;
+  const pct = (() => {
+    if (liveProgress && liveProgress.bytes_total > 0) {
+      return Math.min(100, Math.round((liveProgress.bytes_done / liveProgress.bytes_total) * 100));
+    }
+    if (counts && counts.planned_files > 0) {
+      return Math.min(100, Math.round((counts.verified_files / counts.planned_files) * 100));
+    }
+    return 0;
+  })();
 
   return (
     <div>
@@ -591,8 +779,32 @@ export function App() {
               </section>
             )}
 
-            {/* STEP 2: DESTINATION & OPTIONAL POLICIES */}
-            {step === 2 && (
+            {/* STEP 2: DESTINATION & OPTIONAL POLICIES (OR LIVE ANALYSIS PROGRESS) */}
+            {step === 2 && isPlanning && (
+              <section className="card">
+                <h2 className="card-title">{t.analyzingTitle}</h2>
+                <p className="card-sub">{t.analyzingSub}</p>
+
+                <LiveProgressPanel
+                  progress={liveProgress}
+                  pct={0}
+                  indeterminate={true}
+                  filesLabel={String(liveProgress?.files_done ?? 0)}
+                  t={t}
+                />
+
+                <div className="footer-nav">
+                  <button className="danger big-action" disabled={busy} onClick={handleCancelPlan}>
+                    ⏹ {t.cancelAnalyzeBtn}
+                  </button>
+                  <span style={{ fontSize: "0.82rem", color: "var(--muted)" }}>
+                    🔒 {t.safetyBanner}
+                  </span>
+                </div>
+              </section>
+            )}
+
+            {step === 2 && !isPlanning && (
               <section className="card">
                 <h2 className="card-title">{t.s2Title}</h2>
                 <p className="card-sub">{t.s2Sub}</p>
@@ -703,12 +915,14 @@ export function App() {
                           onChange={(e) => setPreviousJob(e.target.value)}
                         >
                           <option value="">{t.optIncrementalNone}</option>
-                          {history.map((h) => (
-                            <option key={h.job} value={h.job}>
-                              {h.status.account} — {baseName(h.job)} ({h.status.counts.verified_files}{" "}
-                              {t.verifiedOf})
-                            </option>
-                          ))}
+                          {history
+                            .filter((h) => h.status !== null)
+                            .map((h) => (
+                              <option key={h.job} value={h.job}>
+                                {h.status!.account} — {baseName(h.job)} (
+                                {h.status!.counts.verified_files} {t.verifiedOf})
+                              </option>
+                            ))}
                         </select>
                       </label>
                     )}
@@ -754,7 +968,7 @@ export function App() {
                   <div className="stat">
                     <div className="s-label">{t.statFree}</div>
                     <div className="s-val">
-                      {formatBytes(statusEnv?.status.destination_available_bytes)}
+                      {formatBytes(statusEnv?.status?.destination_available_bytes)}
                     </div>
                   </div>
                   <div className="stat">
@@ -763,7 +977,7 @@ export function App() {
                   </div>
                 </div>
 
-                {statusEnv?.status.space_sufficient === false ? (
+                {statusEnv?.status?.space_sufficient === false ? (
                   <div className="banner err">⚠️ {t.spaceLow}</div>
                 ) : (
                   <div className="banner ok">✅ {t.spaceOk}</div>
@@ -801,7 +1015,7 @@ export function App() {
                   <button onClick={() => setStep(2)}>{t.back}</button>
                   <button
                     className="primary big-action"
-                    disabled={busy || statusEnv?.status.space_sufficient === false}
+                    disabled={busy || statusEnv?.status?.space_sufficient === false}
                     onClick={handleStartMigration}
                   >
                     {t.startCopyBtn}
@@ -816,40 +1030,37 @@ export function App() {
                 <h2 className="card-title">{t.s4Title}</h2>
                 <p className="card-sub">{t.s4Sub}</p>
 
-                <div className="progress-track" aria-label="Migration progress">
-                  <div className="progress-fill" style={{ width: `${pct}%` }} />
-                </div>
-                <div className="row" style={{ justifyContent: "space-between", fontSize: "0.9rem" }}>
-                  <strong>
-                    {counts?.verified_files ?? 0} / {counts?.planned_files ?? 0} {t.verifiedOf}
-                  </strong>
-                  <strong>{pct}%</strong>
-                </div>
+                <LiveProgressPanel
+                  progress={liveProgress}
+                  pct={pct}
+                  indeterminate={isMigrating && (liveProgress?.bytes_total ?? 0) === 0}
+                  filesLabel={
+                    liveProgress && liveProgress.files_total > 0
+                      ? `${liveProgress.files_done} / ${liveProgress.files_total}`
+                      : `${counts?.verified_files ?? 0} / ${counts?.planned_files ?? 0}`
+                  }
+                  t={t}
+                />
 
-                <div className="stat-grid" style={{ marginTop: "1rem" }}>
-                  <div className="stat">
-                    <div className="s-label">1. {t.phaseCopy}</div>
-                    <div className="s-val">{isRunning ? "⏳" : "✓"}</div>
-                  </div>
-                  <div className="stat">
-                    <div className="s-label">2. {t.phaseVerify}</div>
-                    <div className="s-val">{counts?.verified_files ?? 0}</div>
-                  </div>
+                <div className="banner warn" style={{ marginTop: "1rem" }}>
+                  💡 {t.pauseSafeNote}
                 </div>
-
-                <div className="banner warn">💡 {t.pauseSafeNote}</div>
 
                 <div className="footer-nav">
-                  {isRunning ? (
-                    <button className="danger big-action" onClick={handlePause}>
+                  {isMigrating ? (
+                    <button className="danger big-action" disabled={busy} onClick={handlePause}>
                       ⏸ {t.pauseBtn}
                     </button>
                   ) : (
-                    <button className="primary big-action" onClick={handleStartMigration}>
+                    <button
+                      className="primary big-action"
+                      disabled={busy}
+                      onClick={handleStartMigration}
+                    >
                       ▶ {t.resumeBtn}
                     </button>
                   )}
-                  {!isRunning && counts && counts.verified_files >= counts.planned_files && (
+                  {!isMigrating && counts && counts.verified_files >= counts.planned_files && (
                     <button className="primary big-action" onClick={() => setStep(5)}>
                       {t.step5Short} →
                     </button>
@@ -958,32 +1169,37 @@ export function App() {
               <p className="card-sub">{t.histEmpty}</p>
             ) : (
               <div className="chip-list">
-                {history.map((h) => {
-                  const hc = h.status.counts;
-                  const done =
-                    hc.planned_files > 0 && hc.verified_files >= hc.planned_files && hc.failed_files === 0;
-                  return (
-                    <div key={h.job} className="chip">
-                      <div className="chip-meta">
-                        <span className="chip-name">
-                          {h.status.account} · {baseName(h.job)}{" "}
-                          <span className={`badge ${done ? "ok" : "muted"}`}>
-                            {hc.verified_files}/{hc.planned_files} {t.verifiedOf}
+                {history
+                  .filter((h) => h.status !== null)
+                  .map((h) => {
+                    const st = h.status!;
+                    const hc = st.counts;
+                    const done =
+                      hc.planned_files > 0 &&
+                      hc.verified_files >= hc.planned_files &&
+                      hc.failed_files === 0;
+                    return (
+                      <div key={h.job} className="chip">
+                        <div className="chip-meta">
+                          <span className="chip-name">
+                            {st.account} · {baseName(h.job)}{" "}
+                            <span className={`badge ${done ? "ok" : "muted"}`}>
+                              {hc.verified_files}/{hc.planned_files} {t.verifiedOf}
+                            </span>
                           </span>
-                        </span>
-                        <span className="chip-path">
-                          {formatBytes(hc.planned_output_bytes)} · {h.job}
-                        </span>
+                          <span className="chip-path">
+                            {formatBytes(hc.planned_output_bytes)} · {h.job}
+                          </span>
+                        </div>
+                        <div className="row">
+                          <button onClick={() => void handleVerify(h.job)}>{t.histVerify}</button>
+                          <button className="primary" onClick={() => void handleOpenJobFromHistory(h)}>
+                            {t.histOpen}
+                          </button>
+                        </div>
                       </div>
-                      <div className="row">
-                        <button onClick={() => void handleVerify(h.job)}>{t.histVerify}</button>
-                        <button className="primary" onClick={() => void handleOpenJobFromHistory(h)}>
-                          {t.histOpen}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
               </div>
             )}
           </section>
