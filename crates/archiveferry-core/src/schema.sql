@@ -13,4 +13,5 @@ CREATE INDEX path_index ON entries(path,kind);
 CREATE INDEX hash_index ON entries(sha,size);
 CREATE INDEX target_index ON entries(target,kind);
 CREATE INDEX media_index ON entries(media_id);
+CREATE TABLE partial_copies(output TEXT PRIMARY KEY, sha TEXT NOT NULL, identity TEXT NOT NULL);
 CREATE TABLE events(time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, operation TEXT NOT NULL, detail TEXT NOT NULL);

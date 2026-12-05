@@ -1,4 +1,5 @@
 """Black-box preservation and recovery checks. Only generated inputs in a private tempdir."""
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -150,7 +151,7 @@ class Migration(unittest.TestCase):
         self.assertEqual(before,out.stat().st_mtime_ns)
         backups=list(self.job.glob("before-v3-*.sqlite"))
         self.assertEqual(len(backups),1)
-        with sqlite3.connect(backups[0]) as backup:
+        with contextlib.closing(sqlite3.connect(backups[0])) as backup:
             self.assertEqual(backup.execute("PRAGMA user_version").fetchone()[0],2)
             self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0],"ok")
         self.action("verify")
@@ -219,9 +220,10 @@ class Migration(unittest.TestCase):
         dest=self.dest/row["output"]
         dest.parent.mkdir(parents=True)
         dest.write_bytes(b"abX")
-        with sqlite3.connect(self.job/"inventory.sqlite") as db:
-            db.execute("CREATE TABLE partial_copies(output TEXT PRIMARY KEY, sha TEXT, identity TEXT)")
+        with contextlib.closing(sqlite3.connect(self.job/"inventory.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS partial_copies(output TEXT PRIMARY KEY, sha TEXT, identity TEXT)")
             db.execute("INSERT INTO partial_copies VALUES(?,?,?)",(row["output"],row["sha256"],f"{dest.stat().st_dev}:{dest.stat().st_ino}"))
+            db.commit()
         self.action("resume",ok=False)
         self.assertEqual(dest.read_bytes(),b"abX")
         dest.write_bytes(b"abc")
@@ -235,7 +237,7 @@ class Migration(unittest.TestCase):
         dest.with_name("old-partial").rename(dest)
         self.action("resume")
         self.assertEqual(dest.read_bytes(),b"abcdef")
-        with sqlite3.connect(self.job/"inventory.sqlite") as db:
+        with contextlib.closing(sqlite3.connect(self.job/"inventory.sqlite")) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM partial_copies").fetchone()[0],0)
 
     def test_destination_lock_conflict(self):
@@ -337,6 +339,97 @@ class Migration(unittest.TestCase):
         self.action("resume")
         self.assertEqual(output.stat().st_mtime_ns,stamp)
         self.assertEqual(self.rows()[0]["state"],"verified")
+
+    def test_takeout_truncated_numbered_unicode_and_modern_album(self):
+        z = self.root / "takeout.zip"
+        nfd_name = "Vacaciones/e\u0301te\u0301.jpg"
+        nfc_json = "Vacaciones/été.jpg.supplemental-metadata.json"
+        modern_album = json.dumps({
+            "title": "Vacaciones",
+            "access": "protected",
+            "date": {"timestamp": "946684800"},
+            "geoData": {"latitude": 40.4, "longitude": -3.7},
+        }).encode()
+        pack_zip(z, [
+            (nfd_name, b"\xff\xd8\xffnfd"),
+            (nfc_json, json.dumps({"title": "été.jpg", "photoTakenTime": {"timestamp": "946684800"}}).encode()),
+            ("Vacaciones/long_camera_photo.jpg", b"\xff\xd8\xfflong"),
+            ("Vacaciones/long_camera_photo.jpg.supplemental-meta.json", json.dumps({"title": "long_camera_photo.jpg", "photoTakenTime": {"timestamp": "946684800"}}).encode()),
+            ("Vacaciones/IMG_001(1).jpg", b"\xff\xd8\xffnum"),
+            ("Vacaciones/IMG_001.jpg(1).json", json.dumps({"title": "IMG_001.jpg", "photoTakenTime": {"timestamp": "946684800"}}).encode()),
+            ("Vacaciones/metadata.json", modern_album),
+            ("CaseTest/Photo.jpg", b"\xff\xd8\xffcase1"),
+            ("CaseTest/photo.jpg", b"\xff\xd8\xffcase2"),
+        ])
+        self.plan(z)
+        self.action("migrate")
+        rows = self.rows()
+        album = next(r for r in rows if r["path"] == "Vacaciones/metadata.json")
+        self.assertEqual(album["kind"], "album")
+        status = json.loads(self.action("status"))
+        self.assertEqual(status["counts"]["unresolved_sidecars"], 0)
+        self.assertTrue(status["space_sufficient"])
+        # Non-colliding filename preserved cleanly without forced hash suffix
+        long_photo = next(r for r in rows if r["path"] == "Vacaciones/long_camera_photo.jpg")
+        self.assertEqual(long_photo["output"], "Library/2000/01/long_camera_photo.jpg")
+        # Case-insensitive collision gets deterministic suffixes
+        case_outputs = {r["output"] for r in rows if r["path"].startswith("CaseTest/")}
+        self.assertEqual(len(case_outputs), 2)
+        self.assertTrue(all("--" in o for o in case_outputs))
+        # Catalog links all three photos to the modern album without requiring albumData
+        catalog_items = [json.loads(line) for line in self.action("catalog", "--skip-verify").splitlines()]
+        vac_media = [c for c in catalog_items if c["kind"] == "photo" and c["path"].startswith("Vacaciones/")]
+        self.assertEqual(len(vac_media), 3)
+        self.assertTrue(all(c["album_entry_id"] == album["id"] for c in vac_media))
+
+    def test_report_formats_escaping_and_redaction(self):
+        evil_name = "=CMD|'calc'!A0_<script>.jpg"
+        (self.src / evil_name).write_bytes(b"\xff\xd8\xffevil")
+        (self.src / (evil_name + ".json")).write_text(json.dumps({
+            "title": evil_name,
+            "description": "<script>alert(1)</script>",
+            "photoTakenTime": {"timestamp": "946684800"},
+        }))
+        self.plan(self.src)
+        self.action("migrate")
+
+        csv_out = self.action("report", "--format", "csv")
+        self.assertIn("'=CMD|", csv_out)
+
+        html_out = self.action("report", "--format", "html")
+        self.assertNotIn("<script>", html_out)
+        self.assertIn("&lt;script&gt;", html_out)
+
+        md_out = self.action("report", "--format", "markdown")
+        self.assertIn("# ArchiveFerry Migration Report", md_out)
+
+        redacted = [json.loads(line) for line in self.action("report", "--redact").splitlines()]
+        self.assertTrue(all(r["account"].startswith("redacted:account:") for r in redacted))
+        self.assertTrue(all(r["path"].startswith("redacted:path:") for r in redacted))
+        self.assertNotIn(evil_name, json.dumps(redacted))
+
+    def test_export_xmp_and_layout_template(self):
+        motion = (Path(__file__).parent / "fixtures/red-16x16.jpg").read_bytes() + b"synthetic-motion-trailer"
+        (self.src / "pixel.jpg").write_bytes(motion)
+        (self.src / "pixel.jpg.json").write_text(json.dumps({
+            "title": "pixel.jpg",
+            "description": "Family <trip> & fun",
+            "favorited": True,
+            "photoTakenTime": {"timestamp": "946684800"},
+        }))
+        self.plan("--template", "year-month-day", self.src)
+        self.action("migrate", "--profile", "performance")
+        media = next(r for r in self.rows() if r["kind"] == "photo")
+        self.assertEqual(media["output"], "Library/2000/01/01/pixel.jpg")
+        xmp_res = json.loads(self.action("export-xmp", "--media", media["id"]))
+        xmp_path = self.dest / xmp_res["xmp_output"]
+        xmp_text = xmp_path.read_text()
+        self.assertIn("<photoshop:DateCreated>2000-01-01T00:00:00Z</photoshop:DateCreated>", xmp_text)
+        self.assertIn("Family &lt;trip&gt; &amp; fun", xmp_text)
+        self.assertIn("<xmp:Rating>5</xmp:Rating>", xmp_text)
+        self.assertEqual((self.dest / media["output"]).read_bytes(), motion)
+        self.action("verify")
+        self.assertIn(xmp_res["xmp_output"], self.action("report", "--format", "sha256"))
 
 
 if __name__ == "__main__":

@@ -43,3 +43,17 @@ Each of the three extracted executables passed all 20 black-box cases with ExifT
 To reproduce, check out the tag, follow docs/development/releasing.md, run just release-dry-run, then sh tests/smb/macos.sh on a Mac with Docker and ExifTool 13.x. For each Linux architecture run sh tests/docker-smoke.sh IMAGE PLATFORM and sh tests/docker-recovery.sh IMAGE PLATFORM. The small-file benchmark is reproducible with just benchmark 10000. Detailed methods and coverage are in benchmarks/README.md and docs/development/compatibility.md.
 
 The next preservation milestone is indexed review of truncated and Unicode-normalized candidates with false-positive fixtures. Embedded writes beyond the baseline JPEG profile, broader album semantics, HTML/CSV reports, web/desktop, SFTP and provider APIs remain open. No stable release is claimed.
+
+## Post-alpha.3 audit and preservation refactoring (unreleased)
+
+Building on `e03cc3b`, an independent audit identified and resolved real-world Takeout, permission, TAR PAX, restoration, and reporting gaps while keeping schemas `1..=3` readable and adding zero new external crates:
+
+- Added modular engine contracts (`contracts.rs`) implemented by the local source, filesystem destination, Google Takeout metadata provider, indexed reconciler, media inspector (with optional bounded `ffprobe`), SHA-256 verifier, and SQLite audit logger.
+- Fixed `paths::inside` failing with `EPERM`/`EACCES` on traverse-only (`0711`) or sandboxed ancestor directories, enabling the entire black-box E2E suite to run inside restricted sandboxes.
+- Upgraded `source.rs` with PAX `"size"` (> 8 GiB TAR members), `"hdrcharset"`, `LIBARCHIVE.xattr.*` / `SCHILY.xattr.*`, PAX global headers, internal `./`/`//` normalization, and lazy payload opening (`visit_lazy`) so `resume` skips re-decompressing already-verified ZIP entries.
+- Replaced `reconcile.sql` with indexed O(N) Rust reconciliation (`reconcile.rs`) supporting modern Takeout album `metadata.json` (without `albumData`), macOS NFD/NFC Unicode folding, truncated `.supplemental-metadata` suffixes, numbered `(1)` collision swaps, 46-char truncation, configurable layout templates (`year-month`, `year-month-day`, `original-path`), and original filename preservation with case-insensitive collision suffixing.
+- Expanded `restore-date` to ExifTool 12.x+ and progressive (`SOF2`) / `ICC_PROFILE` JPEGs (retaining bit-exact original-byte reconstruction verification) and added normalized `export-xmp` sidecars for RAW, HEIC, Motion Photos, and videos.
+- Added CSV (with formula-injection escaping), Markdown, and offline HTML report formats, `--redact` privacy mode, `catalog --skip-verify`, `ExecutionProfile` checkpoint batching, and destination free-space reporting in `status`.
+- Verification on macOS ARM64 (`just check`, `just test`, `just audit`): `cargo fmt`, `clippy -D warnings`, `cargo-deny`, `gitleaks`, **16 Rust unit tests**, and **23 Python E2E tests** all passed cleanly with zero warnings.
+- Local 10,000-file benchmark (`benchmarks/local.py --files 10000` on M4 Pro APFS): `plan` 0.238 s, `migrate` 68.286 s (down from 114.557 s, -40.4%), `verify` 0.876 s (down from 1.534 s, -42.9%), 10,000/10,000 verified.
+- Detailed module-by-module context is maintained in [AI_CONTEXT.md](AI_CONTEXT.md). Web/Tauri, Windows destination identity, SFTP, Immich API, and physical UGREEN NAS validation remain open.

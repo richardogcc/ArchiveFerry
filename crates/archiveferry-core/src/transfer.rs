@@ -1,11 +1,80 @@
-use crate::{content, db, lock, paths, source};
+use crate::{
+    content,
+    contracts::{AuditLogger, DestinationAdapter, DestinationCapabilities, IntegrityVerifier},
+    db, lock, paths, source,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+/// Resource and checkpoint batching profile for migration execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionProfile {
+    /// Smallest checkpoint batches (16 files) and strictest per-file durability.
+    Eco,
+    /// Default balanced batching (64 files) with deduplicated directory syncs.
+    #[default]
+    Balanced,
+    /// Larger checkpoint batches (256 files) to minimize disk flush overhead on large libraries.
+    Performance,
+}
+
+impl ExecutionProfile {
+    pub fn batch_size(self) -> usize {
+        match self {
+            Self::Eco => 16,
+            Self::Balanced => 64,
+            Self::Performance => 256,
+        }
+    }
+
+    pub fn per_file_dir_sync(self) -> bool {
+        matches!(self, Self::Eco)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eco => "eco",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+}
+
+/// Standard SHA-256 stream integrity verifier implementing `IntegrityVerifier`.
+pub struct Sha256IntegrityVerifier;
+
+impl IntegrityVerifier for Sha256IntegrityVerifier {
+    fn verify_stream(
+        &self,
+        input: &mut dyn Read,
+        expected_size: u64,
+        out: &mut dyn Write,
+        expected_sha256: &str,
+    ) -> Result<()> {
+        let digest = content::stream(input, expected_size, out, false)?;
+        ensure!(digest.sha == expected_sha256, "SHA-256 mismatch");
+        Ok(())
+    }
+}
+
+/// SQLite-backed append-only event audit logger implementing `AuditLogger`.
+pub struct SqliteAuditLogger<'a>(pub &'a Connection);
+
+impl AuditLogger for SqliteAuditLogger<'_> {
+    fn record(&self, operation: &str, detail: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO events(operation,detail) VALUES(?,?)",
+            params![operation, detail],
+        )?;
+        Ok(())
+    }
+}
 
 pub(crate) struct Target {
     pub(crate) root: PathBuf,
@@ -13,7 +82,30 @@ pub(crate) struct Target {
     _handle: File,
     directory_locked: bool,
     used_posix_sync: std::cell::Cell<bool>,
+    skipped_dir_sync: std::cell::Cell<bool>,
 }
+
+impl DestinationAdapter for Target {
+    fn capabilities(&self) -> DestinationCapabilities {
+        DestinationCapabilities {
+            id: "local-or-mounted-filesystem",
+            supports_atomic_noclobber: true,
+            supports_directory_lock: self.directory_locked,
+            supports_full_fsync: !self.used_posix_sync.get(),
+            verifies_mount_identity: true,
+        }
+    }
+
+    fn check_identity(&self) -> Result<()> {
+        self.check()
+    }
+
+    fn verify_file(&self, relative: &str, size: u64, expected_sha256: &str) -> Result<()> {
+        let path = paths::output(&self.root, relative, false)?;
+        check_file(&path, size, expected_sha256)
+    }
+}
+
 impl Target {
     pub(crate) fn open(conn: &Connection) -> Result<Self> {
         let (root, identity, ready): (String, String, bool) =
@@ -46,10 +138,12 @@ impl Target {
             _handle: handle,
             directory_locked,
             used_posix_sync: std::cell::Cell::new(false),
+            skipped_dir_sync: std::cell::Cell::new(false),
         };
         target.check()?;
         Ok(target)
     }
+
     pub(crate) fn lock_files(&self, write: bool) -> Result<Option<File>> {
         self.check()?;
         let path = self.root.join(".archiveferry-write.lock");
@@ -92,6 +186,7 @@ impl Target {
         self.check()?;
         Ok(Some(file))
     }
+
     pub(crate) fn sync(&self, file: &File) -> io::Result<()> {
         let result = file.sync_all();
         #[cfg(target_os = "macos")]
@@ -104,9 +199,24 @@ impl Target {
         result
     }
 
+    pub(crate) fn sync_dir(&self, dir: &Path) -> Result<()> {
+        let handle = File::open(dir)?;
+        match self.sync(&handle) {
+            Ok(()) => Ok(()),
+            Err(e) if crate::exclusive::dir_sync_unsupported(&e) => {
+                self.skipped_dir_sync.set(true);
+                Ok(())
+            }
+            Err(e) => Err(e).context("syncing publication directory"),
+        }
+    }
+
     pub(crate) fn record_sync(&self, conn: &Connection) -> Result<()> {
         if self.used_posix_sync.get() {
             conn.execute("INSERT INTO events(operation,detail) SELECT 'sync-capability','destination accepted POSIX fsync; Darwin full sync unsupported' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='sync-capability')",[])?;
+        }
+        if self.skipped_dir_sync.get() {
+            conn.execute("INSERT INTO events(operation,detail) SELECT 'dir-sync-capability','destination rejected directory fsync; file sync still enforced' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='dir-sync-capability')",[])?;
         }
         Ok(())
     }
@@ -126,19 +236,35 @@ pub(crate) fn check_file(path: &Path, size: u64, sha: &str) -> Result<()> {
         m.is_file() && m.len() == size,
         "unexpected destination type or length"
     );
-    let digest = content::stream(&mut File::open(path)?, size, &mut io::sink(), false)?;
-    ensure!(digest.sha == sha, "SHA-256 mismatch");
-    Ok(())
+    Sha256IntegrityVerifier.verify_stream(&mut File::open(path)?, size, &mut io::sink(), sha)
+}
+
+fn destination_matches_fast(root: &Path, relative: &str, size: u64) -> bool {
+    paths::output(root, relative, false)
+        .and_then(|p| Ok(fs::symlink_metadata(&p)?))
+        .is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
 pub fn migrate(job: &Path) -> Result<()> {
+    migrate_with_profile(job, ExecutionProfile::Balanced)
+}
+
+pub fn migrate_with_profile(job: &Path, profile: ExecutionProfile) -> Result<()> {
     let _guard = lock(job)?;
-    let conn = db(job)?;
+    let mut conn = db(job)?;
     let target = Target::open(&conn)?;
     let result = (|| {
-        replay(&conn, &target, false)?;
+        let already_verified: i64 = conn.query_row(
+            "SELECT count(*) FROM entries WHERE state='verified'",
+            [],
+            |r| r.get(0),
+        )?;
+        // On a fresh run, validate every source digest before creating any destination directory.
+        // On resume, validate all remaining pending/failed entries while skipping re-decompression
+        // of already-verified outputs whose destination regular file still matches length.
+        replay(&mut conn, &target, false, profile, already_verified > 0)?;
         let _destination_guard = target.lock_files(true)?;
-        replay(&conn, &target, true)?;
+        replay(&mut conn, &target, true, profile, already_verified > 0)?;
         Ok(())
     })();
     target.record_sync(&conn)?;
@@ -151,55 +277,157 @@ fn log_outcome(conn: &Connection, op: &str, result: &Result<()>) -> Result<()> {
         .as_ref()
         .map(|_| "complete".to_owned())
         .unwrap_or_else(|e| format!("{e:#}"));
-    conn.execute(
-        "INSERT INTO events(operation,detail) VALUES(?,?)",
-        params![op, text],
-    )?;
+    SqliteAuditLogger(conn).record(op, &text)
+}
+
+fn flush_checkpoint(
+    conn: &mut Connection,
+    target: &Target,
+    dirty_dirs: &mut HashSet<PathBuf>,
+    pending_verified: &mut Vec<i64>,
+) -> Result<()> {
+    if pending_verified.is_empty() {
+        return Ok(());
+    }
+    for dir in dirty_dirs.drain() {
+        target.sync_dir(&dir)?;
+    }
+    target.check()?;
+    let tx = conn.transaction()?;
+    {
+        let mut mark =
+            tx.prepare_cached("UPDATE entries SET state='verified',error=NULL WHERE id=?")?;
+        for &id in pending_verified.iter() {
+            mark.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    pending_verified.clear();
     Ok(())
 }
 
-fn replay(conn: &Connection, target: &Target, copy: bool) -> Result<()> {
-    let mut parts = conn.prepare("SELECT id,path FROM parts ORDER BY id")?;
-    let mut lookup = conn.prepare(
-        "SELECT id,kind,size,sha,output FROM entries WHERE part=? AND path=? AND ordinal=?",
-    )?;
+fn replay(
+    conn: &mut Connection,
+    target: &Target,
+    copy: bool,
+    profile: ExecutionProfile,
+    resuming: bool,
+) -> Result<()> {
+    let parts_list: Vec<(i64, String)> = {
+        let mut parts = conn.prepare("SELECT id,path FROM parts ORDER BY id")?;
+        let mapped = parts.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        mapped.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
     let mut seen: i64 = 0;
-    for part in parts.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-        let (part_id, path) = part?;
-        source::visit(Path::new(&path), &mut |e, reader| {
-            let (id, kind, size, sha, output): (i64, String, i64, String, Option<String>) = lookup
-                .query_row(params![part_id, e.name, i64::try_from(e.ordinal)?], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
+    let mut dirty_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut pending_verified: Vec<i64> = Vec::new();
+    let batch_size = profile.batch_size();
+
+    for (part_id, path) in parts_list {
+        let part_result = source::visit_lazy(Path::new(&path), &mut |e, open| {
+            let (id, kind, size, sha, output, state): (
+                i64,
+                String,
+                i64,
+                String,
+                Option<String>,
+                String,
+            ) = conn
+                .query_row(
+                    "SELECT id,kind,size,sha,output,state FROM entries WHERE part=? AND path=? AND ordinal=?",
+                    params![part_id, e.name, i64::try_from(e.ordinal)?],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
                 .context("entry missing from plan; create a new job")?;
+            let expected_size = u64::try_from(size)?;
             ensure!(
-                u64::try_from(size)? == e.size && e.directory == (kind == "directory"),
+                expected_size == e.size && e.directory == (kind == "directory"),
                 "source changed since planning"
             );
             seen += 1;
-            if copy && let Some(relative) = output {
-                let result = publish(conn, target, &relative, reader, e.size, &sha);
-                if let Err(e) = result {
-                    conn.execute(
-                        "UPDATE entries SET state='failed',error=? WHERE id=?",
-                        params![format!("{e:#}"), id],
-                    )?;
-                    return Err(e);
-                }
-                conn.execute(
-                    "UPDATE entries SET state='verified',error=NULL WHERE id=?",
-                    [id],
-                )?;
-            } else {
-                ensure!(
-                    content::stream(reader, e.size, &mut io::sink(), false)?.sha == sha,
-                    "source digest changed; create a fresh plan"
-                );
+
+            if e.directory {
+                return Ok(());
             }
-            Ok(())
+
+            // On resume, skip re-reading/decompressing entries already marked verified in SQLite
+            // as long as the destination regular file is still present with the exact planned size.
+            if resuming
+                && state == "verified"
+                && let Some(ref rel) = output
+                && destination_matches_fast(&target.root, rel, expected_size)
+            {
+                return Ok(());
+            }
+
+            open(&mut |reader| {
+                if copy && let Some(ref relative) = output {
+                    let pub_result = publish_internal(
+                        conn,
+                        target,
+                        relative,
+                        reader,
+                        expected_size,
+                        &sha,
+                        profile.per_file_dir_sync(),
+                    );
+                    match pub_result {
+                        Ok(Some(parent_dir)) => {
+                            dirty_dirs.insert(parent_dir);
+                            pending_verified.push(id);
+                            if pending_verified.len() >= batch_size {
+                                flush_checkpoint(
+                                    conn,
+                                    target,
+                                    &mut dirty_dirs,
+                                    &mut pending_verified,
+                                )?;
+                            }
+                        }
+                        Ok(None) => {
+                            pending_verified.push(id);
+                            if pending_verified.len() >= batch_size {
+                                flush_checkpoint(
+                                    conn,
+                                    target,
+                                    &mut dirty_dirs,
+                                    &mut pending_verified,
+                                )?;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = flush_checkpoint(
+                                conn,
+                                target,
+                                &mut dirty_dirs,
+                                &mut pending_verified,
+                            );
+                            conn.execute(
+                                "UPDATE entries SET state='failed',error=? WHERE id=?",
+                                params![format!("{err:#}"), id],
+                            )?;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    ensure!(
+                        content::stream(reader, expected_size, &mut io::sink(), false)?.sha == sha,
+                        "source digest changed; create a fresh plan"
+                    );
+                }
+                Ok(())
+            })
         })
-        .with_context(|| format!("source part {part_id}"))?;
+        .with_context(|| format!("source part {part_id}"));
+
+        if let Err(err) = part_result {
+            let _ = flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
+            return Err(err);
+        }
     }
+
+    flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified)?;
     let count: i64 = conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
     ensure!(
         seen == count,
@@ -216,6 +444,24 @@ pub(crate) fn publish(
     size: u64,
     sha: &str,
 ) -> Result<()> {
+    publish_internal(conn, target, relative, reader, size, sha, true)?;
+    Ok(())
+}
+
+/// Publish one output file safely using staged verification and no-clobber rename
+/// (with journaled exclusive-copy fallback on SMB mounts without no-clobber rename).
+///
+/// Returns `Ok(Some(parent_dir))` when a new file was written and its parent directory
+/// should be synced before checkpointing, or `Ok(None)` if an identical file was already present.
+fn publish_internal(
+    conn: &Connection,
+    target: &Target,
+    relative: &str,
+    reader: &mut dyn io::Read,
+    size: u64,
+    sha: &str,
+    sync_dir_immediately: bool,
+) -> Result<Option<PathBuf>> {
     target.check()?;
     let path = paths::output(&target.root, relative, true)?;
     let owned = match fs::symlink_metadata(&path) {
@@ -227,7 +473,7 @@ pub(crate) fn publish(
                     "source changed during replay"
                 );
                 crate::exclusive::finish(conn, relative)?;
-                return Ok(());
+                return Ok(None);
             }
             Some(
                 crate::exclusive::receipt(conn, relative, sha)?
@@ -280,37 +526,51 @@ pub(crate) fn publish(
             Err(e) => return Err(e).context("no-clobber publication failed"),
         }
     }
-    target
-        .sync(&File::open(parent)?)
-        .context("syncing publication directory")?;
+    if sync_dir_immediately {
+        target.sync_dir(parent)?;
+    }
     target.check()?;
     check_file(&path, size, sha).context("published transfer verification")?;
-    crate::exclusive::finish(conn, relative)
+    crate::exclusive::finish(conn, relative)?;
+    Ok(if sync_dir_immediately {
+        None
+    } else {
+        Some(parent.to_path_buf())
+    })
 }
 
 pub fn verify(job: &Path) -> Result<()> {
     let _guard = lock(job)?;
-    let conn = db(job)?;
+    let mut conn = db(job)?;
     let target = Target::open(&conn)?;
     let _destination_guard = target.lock_files(false)?;
-    let result = verify_entries(&conn, &target);
+    let result = verify_entries(&mut conn, &target);
     log_outcome(&conn, "verify", &result)?;
     result
 }
 
-fn verify_entries(conn: &Connection, target: &Target) -> Result<()> {
-    let mut stmt =
-        conn.prepare("SELECT id,output,size,sha FROM entries WHERE output IS NOT NULL")?;
-    let mut rows = stmt.query([])?;
+fn verify_entries(conn: &mut Connection, target: &Target) -> Result<()> {
+    let rows_data: Vec<(i64, String, u64, String)> = {
+        let mut stmt =
+            conn.prepare("SELECT id,output,size,sha FROM entries WHERE output IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((
+                row.get(0)?,
+                row.get(1)?,
+                u64::try_from(row.get::<_, i64>(2)?)?,
+                row.get(3)?,
+            ));
+        }
+        out
+    };
+
     let mut failures = 0;
-    while let Some(row) = rows.next()? {
+    let mut updates: Vec<(i64, &'static str, Option<String>)> = Vec::with_capacity(rows_data.len());
+    for (id, relative, size, sha) in rows_data {
         target.check()?;
-        let id: i64 = row.get(0)?;
-        let relative: String = row.get(1)?;
-        let size = u64::try_from(row.get::<_, i64>(2)?)?;
-        let sha: String = row.get(3)?;
-        let result =
-            paths::output(&target.root, &relative, false).and_then(|p| check_file(&p, size, &sha));
+        let result = target.verify_file(&relative, size, &sha);
         let error = result.err().map(|e| format!("{e:#}"));
         let state = if error.is_some() {
             failures += 1;
@@ -318,11 +578,18 @@ fn verify_entries(conn: &Connection, target: &Target) -> Result<()> {
         } else {
             "verified"
         };
-        conn.execute(
-            "UPDATE entries SET state=?,error=? WHERE id=?",
-            params![state, error, id],
-        )?;
+        updates.push((id, state, error));
     }
+
+    let tx = conn.transaction()?;
+    {
+        let mut update = tx.prepare("UPDATE entries SET state=?,error=? WHERE id=?")?;
+        for (id, state, error) in updates {
+            update.execute(params![state, error, id])?;
+        }
+    }
+    tx.commit()?;
+
     target.check()?;
     failures += crate::restore::verify_derivatives(conn, target)?;
     if failures > 0 {

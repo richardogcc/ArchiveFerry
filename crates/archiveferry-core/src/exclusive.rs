@@ -15,6 +15,11 @@ pub fn unsupported(e: &io::Error) -> bool {
     }
     e.kind() == io::ErrorKind::Unsupported
 }
+
+pub fn dir_sync_unsupported(e: &io::Error) -> bool {
+    unsupported(e) || e.kind() == io::ErrorKind::InvalidInput
+}
+
 fn identity(file: &File) -> Result<String> {
     #[cfg(unix)]
     {
@@ -29,6 +34,7 @@ fn identity(file: &File) -> Result<String> {
         anyhow::bail!("file identity unavailable")
     }
 }
+
 fn enabled(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='partial_copies' AND type='table')",
@@ -36,6 +42,7 @@ fn enabled(conn: &Connection) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+
 pub fn receipt(conn: &Connection, path: &str, sha: &str) -> Result<Option<String>> {
     if !enabled(conn)? {
         return Ok(None);
@@ -48,6 +55,7 @@ pub fn receipt(conn: &Connection, path: &str, sha: &str) -> Result<Option<String
         )
         .optional()?)
 }
+
 pub fn finish(conn: &Connection, path: &str) -> Result<()> {
     if enabled(conn)? {
         conn.execute("DELETE FROM partial_copies WHERE output=?", [path])?;

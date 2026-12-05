@@ -72,9 +72,19 @@ fn read_json(c: &Connection, root: &Path, id: i64) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes.json)?)
 }
 
-pub fn catalog(job: &Path, mut out: impl Write) -> Result<()> {
-    // An independent verification permits offline sources and rejects stale destination evidence.
-    transfer::verify(job)?;
+pub fn catalog(job: &Path, out: impl Write) -> Result<()> {
+    catalog_with_options(job, out, false)
+}
+
+/// Export the verified logical media and album catalog as JSON Lines.
+///
+/// By default performs a full destination verification first; pass `skip_verify = true`
+/// when exporting immediately after a verified migration on large network shares
+/// (each read JSON sidecar/album evidence file is still verified against its planned SHA-256).
+pub fn catalog_with_options(job: &Path, mut out: impl Write, skip_verify: bool) -> Result<()> {
+    if !skip_verify {
+        transfer::verify(job)?;
+    }
     let _guard = lock(job)?;
     let c = db(job)?;
     let (root, identity, account): (String, String, String) =

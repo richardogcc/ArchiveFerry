@@ -1,3 +1,4 @@
+use crate::contracts::{EntryVisitor, SourceAdapter, SourceCapabilities, SourceEntry};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use rawzip::{CompressionMethod, ZipArchive};
@@ -13,27 +14,48 @@ const MAX_MEMBER: u64 = 64 * GIB;
 const MAX_PART: u64 = 4 * 1024 * GIB;
 const MAX_ENTRIES: u64 = 4_000_000;
 
-pub struct Entry<'a> {
-    pub name: &'a str,
-    pub ordinal: u64,
-    pub size: u64,
-    pub directory: bool,
-}
-type Visitor<'a> = dyn FnMut(Entry, &mut dyn Read) -> Result<()> + 'a;
+pub type Entry<'a> = SourceEntry<'a>;
+type Visitor<'a> = EntryVisitor<'a>;
+pub type ReaderOpener<'a> =
+    dyn FnMut(&mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> + 'a;
+pub type LazyVisitor<'a> = dyn FnMut(SourceEntry<'_>, &mut ReaderOpener<'_>) -> Result<()> + 'a;
 
-fn safe_name(path: &str) -> Result<&str> {
+/// Local filesystem, ZIP and TGZ source adapter.
+pub struct LocalSourceAdapter;
+
+impl SourceAdapter for LocalSourceAdapter {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            id: "local-fs-zip-tgz",
+            read_only: true,
+            supports_random_access: true,
+            preserves_internal_paths: true,
+        }
+    }
+
+    fn visit(&self, root: &Path, visitor: &mut EntryVisitor<'_>) -> Result<()> {
+        visit(root, visitor)
+    }
+}
+
+pub(crate) fn safe_name(path: &str) -> Result<String> {
     ensure!(
         path.len() <= 16384 && !path.contains(['\\', '\0']),
         "invalid entry path"
     );
-    let path = path.trim_start_matches("./").trim_end_matches('/');
     ensure!(
-        !path.starts_with('/')
-            && !path.split('/').any(|p| p == "..")
-            && path.as_bytes().get(1).is_none_or(|c| *c != b':'),
+        !path.starts_with('/') && path.as_bytes().get(1).is_none_or(|c| *c != b':'),
         "unsafe entry path {path:?}"
     );
-    Ok(path)
+    let mut parts = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => (),
+            ".." => bail!("unsafe entry path {path:?}"),
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
 }
 
 #[derive(Default)]
@@ -43,28 +65,36 @@ struct Budget {
 }
 
 impl Budget {
-    fn visit(&mut self, item: Entry, input: &mut dyn Read, callback: &mut Visitor) -> Result<()> {
+    fn check_and_prepare(&mut self, item: &Entry<'_>) -> Result<String> {
         self.entries += 1;
         ensure!(
             self.entries <= MAX_ENTRIES && item.size <= MAX_MEMBER,
             "input exceeds entry limits"
         );
-        self.bytes += item.size;
+        self.bytes = self
+            .bytes
+            .checked_add(item.size)
+            .context("input exceeds expansion limit")?;
         ensure!(self.bytes <= MAX_PART, "input exceeds expansion limit");
         ensure!(
             !item.directory || item.size == 0,
             "directory contains payload"
         );
         let name = safe_name(item.name)?;
-        ensure!(
-            item.directory || (!name.is_empty() && name != "."),
-            "missing filename"
-        );
-        callback(Entry { name, ..item }, input).with_context(|| format!("entry {name:?}"))
+        ensure!(item.directory || !name.is_empty(), "missing filename");
+        Ok(name)
     }
 }
 
-pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
+pub fn visit(path: &Path, callback: &mut Visitor<'_>) -> Result<()> {
+    visit_lazy(path, &mut |item, open| {
+        open(&mut |reader| callback(item.clone(), reader))
+    })
+}
+
+/// Visit entries in a directory, ZIP or TGZ lazily: `open` is only invoked if the caller
+/// decides to read the payload (leveraging random access in directories and ZIPs).
+pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
     let mut budget = Budget::default();
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
@@ -75,17 +105,17 @@ pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
         {
             let entry = entry?;
             let relative = entry.path().strip_prefix(path)?;
-            let name = relative
+            let raw_name = relative
                 .to_str()
                 .context("non-UTF-8 input path")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
             let ty = entry.file_type();
             ensure!(
                 ty.is_dir() || ty.is_file(),
-                "unsupported link or special file {name:?}"
+                "unsupported link or special file {raw_name:?}"
             );
-            let item = Entry {
-                name: &name,
+            let raw_item = Entry {
+                name: &raw_name,
                 ordinal: 0,
                 directory: ty.is_dir(),
                 size: if ty.is_file() {
@@ -94,11 +124,20 @@ pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
                     0
                 },
             };
-            if ty.is_dir() {
-                budget.visit(item, &mut io::empty(), callback)?;
-            } else {
-                budget.visit(item, &mut File::open(entry.path())?, callback)?;
-            }
+            let clean = budget.check_and_prepare(&raw_item)?;
+            let item = Entry {
+                name: &clean,
+                ..raw_item
+            };
+            let entry_path = entry.path();
+            let mut open = |f: &mut dyn FnMut(&mut dyn Read) -> Result<()>| -> Result<()> {
+                if ty.is_dir() {
+                    f(&mut io::empty())
+                } else {
+                    f(&mut File::open(entry_path)?)
+                }
+            };
+            callback(item, &mut open).with_context(|| format!("entry {clean:?}"))?;
         }
         return Ok(());
     }
@@ -124,7 +163,7 @@ pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
                 "unsupported ZIP link or special entry"
             );
             let raw = e.file_path();
-            let name = std::str::from_utf8(raw.as_ref())?;
+            let raw_name = std::str::from_utf8(raw.as_ref())?;
             let size = e.uncompressed_size_hint();
             ensure!(
                 size <= e
@@ -133,25 +172,38 @@ pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
                     .saturating_add(1 << 20),
                 "ZIP ratio exceeds limit"
             );
-            let item = Entry {
-                name,
+            let raw_item = Entry {
+                name: raw_name,
                 ordinal: budget.entries,
                 size,
                 directory: e.is_dir() || mode == 0o040000,
             };
-            let data = zip.get_entry(e.wayfinder())?;
-            let reader = data.reader();
-            match e.compression_method() {
-                CompressionMethod::STORE => {
-                    budget.visit(item, &mut data.verifying_reader(reader), callback)?
+            let clean = budget.check_and_prepare(&raw_item)?;
+            let item = Entry {
+                name: &clean,
+                ..raw_item
+            };
+            let method = e.compression_method();
+            ensure!(
+                matches!(
+                    method,
+                    CompressionMethod::STORE | CompressionMethod::DEFLATE
+                ),
+                "unsupported ZIP compression {method:?}"
+            );
+            let wayfinder = e.wayfinder();
+            let mut open = |f: &mut dyn FnMut(&mut dyn Read) -> Result<()>| -> Result<()> {
+                let data = zip.get_entry(wayfinder)?;
+                let reader = data.reader();
+                match method {
+                    CompressionMethod::STORE => f(&mut data.verifying_reader(reader)),
+                    CompressionMethod::DEFLATE => {
+                        f(&mut data.verifying_reader(DeflateDecoder::new(reader)))
+                    }
+                    other => bail!("unsupported ZIP compression {other:?}"),
                 }
-                CompressionMethod::DEFLATE => budget.visit(
-                    item,
-                    &mut data.verifying_reader(DeflateDecoder::new(reader)),
-                    callback,
-                )?,
-                other => bail!("unsupported ZIP compression {other:?}"),
-            }
+            };
+            callback(item, &mut open).with_context(|| format!("entry {clean:?}"))?;
         }
         ensure!(
             budget.entries == zip.entries_hint(),
@@ -169,15 +221,44 @@ pub fn visit(path: &Path, callback: &mut Visitor) -> Result<()> {
     Ok(())
 }
 
-fn visit_tar(input: &mut dyn Read, budget: &mut Budget, callback: &mut Visitor) -> Result<()> {
+fn is_safe_pax_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "atime"
+            | "mtime"
+            | "ctime"
+            | "uid"
+            | "gid"
+            | "uname"
+            | "gname"
+            | "comment"
+            | "hdrcharset"
+            | "SCHILY.fflags"
+            | "SCHILY.devmajor"
+            | "SCHILY.devminor"
+            | "SCHILY.ino"
+            | "SCHILY.nlink"
+    ) || key.starts_with("LIBARCHIVE.xattr.")
+        || key.starts_with("SCHILY.xattr.")
+}
+
+fn visit_tar(
+    input: &mut dyn Read,
+    budget: &mut Budget,
+    callback: &mut LazyVisitor<'_>,
+) -> Result<()> {
     let mut block = [0; 512];
     let mut extended_name = None;
+    let mut extended_size: Option<u64> = None;
     loop {
         input
             .read_exact(&mut block)
             .context("incomplete TAR header or terminator")?;
         if block == [0; 512] {
-            ensure!(extended_name.is_none(), "orphan TAR extension");
+            ensure!(
+                extended_name.is_none() && extended_size.is_none(),
+                "orphan TAR extension"
+            );
             input.read_exact(&mut block)?;
             ensure!(block == [0; 512], "incomplete TAR terminator");
             let mut tail = [0; 8192];
@@ -200,15 +281,19 @@ fn visit_tar(input: &mut dyn Read, budget: &mut Budget, callback: &mut Visitor) 
             .sum();
         ensure!(sum + 8 * 32 == h.cksum()?, "invalid TAR header checksum");
         let ty = h.entry_type();
-        let size = h.entry_size()?;
-        let mut payload = (&mut *input).take(size);
-        if ty.is_gnu_longname() || ty.is_pax_local_extensions() {
-            ensure!(
-                size <= 64 * 1024 && extended_name.is_none(),
-                "unsupported TAR extension size or nesting"
-            );
+        let header_size = h.entry_size()?;
+        if ty.is_gnu_longname() || ty.is_pax_local_extensions() || ty.is_pax_global_extensions() {
+            ensure!(header_size <= 64 * 1024, "unsupported TAR extension size");
+            if !ty.is_pax_global_extensions() {
+                ensure!(
+                    extended_name.is_none() && extended_size.is_none(),
+                    "unsupported TAR extension nesting"
+                );
+            }
+            let mut payload = (&mut *input).take(header_size);
             let mut data = Vec::new();
             payload.read_to_end(&mut data)?;
+            ensure!(payload.limit() == 0, "incomplete TAR payload");
             if ty.is_gnu_longname() {
                 extended_name = Some(
                     std::str::from_utf8(&data)?
@@ -218,33 +303,158 @@ fn visit_tar(input: &mut dyn Read, budget: &mut Budget, callback: &mut Visitor) 
             } else {
                 for field in tar::PaxExtensions::new(&data) {
                     let field = field?;
-                    match field.key()? {
-                        "path" => extended_name = Some(field.value()?.to_owned()),
-                        "atime" | "mtime" | "ctime" | "uid" | "gid" | "uname" | "gname"
-                        | "comment" => (),
-                        other => bail!("unsupported TAR attribute {other:?}"),
+                    let key = field.key()?;
+                    if key == "path" && !ty.is_pax_global_extensions() {
+                        extended_name = Some(field.value()?.to_owned());
+                    } else if key == "size" && !ty.is_pax_global_extensions() {
+                        let parsed: u64 = field
+                            .value()?
+                            .parse()
+                            .context("invalid PAX size attribute")?;
+                        extended_size = Some(parsed);
+                    } else if is_safe_pax_metadata_key(key) {
+                        // Safe non-payload metadata (xattrs, timestamps, ownership, charset).
+                    } else {
+                        bail!("unsupported TAR attribute {key:?}");
                     }
                 }
             }
+            let pad = ((512 - header_size % 512) % 512) as usize;
+            input.read_exact(&mut block[..pad])?;
         } else {
             ensure!(
                 ty.is_dir() || ty.is_file(),
                 "unsupported TAR link or special member"
             );
+            let size = extended_size.take().unwrap_or(header_size);
+            let mut payload = (&mut *input).take(size);
             let name_bytes = h.path_bytes();
-            let name = extended_name
+            let raw_name = extended_name
                 .take()
                 .unwrap_or(std::str::from_utf8(&name_bytes)?.to_owned());
-            let item = Entry {
-                name: &name,
+            let raw_item = Entry {
+                name: &raw_name,
                 ordinal: budget.entries,
                 size,
                 directory: ty.is_dir(),
             };
-            budget.visit(item, &mut payload, callback)?;
+            let clean = budget.check_and_prepare(&raw_item)?;
+            let item = Entry {
+                name: &clean,
+                ..raw_item
+            };
+            let mut opened = false;
+            let mut open = |f: &mut dyn FnMut(&mut dyn Read) -> Result<()>| -> Result<()> {
+                opened = true;
+                f(&mut payload)
+            };
+            callback(item, &mut open).with_context(|| format!("entry {clean:?}"))?;
+            if !opened && payload.limit() > 0 {
+                io::copy(&mut payload, &mut io::sink())?;
+            }
+            ensure!(payload.limit() == 0, "incomplete TAR payload");
+            let pad = ((512 - size % 512) % 512) as usize;
+            input.read_exact(&mut block[..pad])?;
         }
-        ensure!(payload.limit() == 0, "incomplete TAR payload");
-        let pad = ((512 - size % 512) % 512) as usize;
-        input.read_exact(&mut block[..pad])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+
+    #[test]
+    fn safe_name_normalizes_and_rejects_traversal() -> Result<()> {
+        assert_eq!(safe_name("./Fotos//./2024/a.jpg")?, "Fotos/2024/a.jpg");
+        assert_eq!(safe_name("a/b/")?, "a/b");
+        assert!(safe_name("../escape").is_err());
+        assert!(safe_name("a/../b").is_err());
+        assert!(safe_name("/abs/path").is_err());
+        assert!(safe_name("C:drive/file").is_err());
+        assert!(safe_name("a\\b").is_err());
+        assert!(safe_name("a\0b").is_err());
+        Ok(())
+    }
+
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        loop {
+            let candidate = format!("{len}{body}");
+            if candidate.len() == len {
+                return candidate.into_bytes();
+            }
+            len = candidate.len();
+        }
+    }
+
+    fn write_tar_header(buf: &mut Vec<u8>, name: &str, entry_type: tar::EntryType, size: u64) {
+        let mut h = tar::Header::new_ustar();
+        h.set_path(name).unwrap();
+        h.set_entry_type(entry_type);
+        h.set_size(size);
+        h.set_mode(0o644);
+        h.set_cksum();
+        buf.extend_from_slice(h.as_bytes());
+    }
+
+    fn pad_tar(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        buf.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    #[test]
+    fn visit_tar_accepts_pax_xattrs_global_header_and_pax_size() -> Result<()> {
+        let mut raw = Vec::new();
+        // Global PAX header with comment and hdrcharset
+        let mut global = pax_record("comment", "synthetic");
+        global.extend(pax_record("hdrcharset", "UTF-8"));
+        write_tar_header(
+            &mut raw,
+            "pax_global_header",
+            tar::EntryType::XGlobalHeader,
+            global.len() as u64,
+        );
+        pad_tar(&mut raw, &global);
+
+        // Local PAX header with xattr and explicit size
+        let payload = b"hello world!";
+        let mut local = pax_record("LIBARCHIVE.xattr.com.apple.quarantine", "0081");
+        local.extend(pax_record("size", &payload.len().to_string()));
+        local.extend(pax_record("path", "Takeout/Google Photos/clip.mp4"));
+        write_tar_header(
+            &mut raw,
+            "PaxHeaders/clip.mp4",
+            tar::EntryType::XHeader,
+            local.len() as u64,
+        );
+        pad_tar(&mut raw, &local);
+
+        write_tar_header(&mut raw, "clip.mp4", tar::EntryType::Regular, 0);
+        pad_tar(&mut raw, payload);
+        raw.extend(std::iter::repeat_n(0u8, 1024));
+
+        let temp = tempfile::tempdir()?;
+        let tgz = temp.path().join("export.tgz");
+        {
+            let mut gz = GzEncoder::new(File::create(&tgz)?, Compression::default());
+            io::Write::write_all(&mut gz, &raw)?;
+            gz.finish()?;
+        }
+
+        let mut seen = Vec::new();
+        visit(&tgz, &mut |entry, reader| {
+            let mut body = Vec::new();
+            reader.read_to_end(&mut body)?;
+            seen.push((entry.name.to_owned(), entry.size, body));
+            Ok(())
+        })?;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "Takeout/Google Photos/clip.mp4");
+        assert_eq!(seen[0].1, payload.len() as u64);
+        assert_eq!(seen[0].2, payload);
+        Ok(())
     }
 }

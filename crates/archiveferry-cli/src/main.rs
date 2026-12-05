@@ -14,6 +14,40 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum LayoutArg {
+    YearMonth,
+    YearMonthDay,
+    OriginalPath,
+}
+
+impl From<LayoutArg> for engine::LayoutTemplate {
+    fn from(value: LayoutArg) -> Self {
+        match value {
+            LayoutArg::YearMonth => Self::YearMonth,
+            LayoutArg::YearMonthDay => Self::YearMonthDay,
+            LayoutArg::OriginalPath => Self::OriginalPath,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    Eco,
+    Balanced,
+    Performance,
+}
+
+impl From<ProfileArg> for engine::ExecutionProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Eco => Self::Eco,
+            ProfileArg::Balanced => Self::Balanced,
+            ProfileArg::Performance => Self::Performance,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Hash all input entries and persist a dry run in a new private local directory.
@@ -30,7 +64,10 @@ enum Command {
         /// Share a physical output for identical bytes in the same account, date bucket and extension.
         #[arg(long)]
         consolidate_exact: bool,
-        #[arg(required=true,num_args=1..)]
+        /// Library folder organization template.
+        #[arg(long, value_enum, default_value = "year-month")]
+        template: LayoutArg,
+        #[arg(required = true, num_args = 1..)]
         inputs: Vec<PathBuf>,
     },
     /// Recheck the plan, publish unmodified bytes and verify from the destination.
@@ -38,6 +75,9 @@ enum Command {
     Migrate {
         #[arg(long)]
         job: PathBuf,
+        /// Checkpoint and sync batching profile.
+        #[arg(long, value_enum, default_value = "balanced")]
+        profile: ProfileArg,
     },
     /// Reread the destination. Source inputs can be offline.
     Verify {
@@ -49,17 +89,23 @@ enum Command {
         #[arg(long)]
         job: PathBuf,
     },
-    /// Stream one JSON record per entry or an interoperable SHA-256 manifest.
+    /// Stream inventory records as JSONL, SHA-256 manifest, CSV, Markdown or standalone HTML.
     Report {
         #[arg(long)]
         job: PathBuf,
         #[arg(long, value_enum, default_value = "jsonl")]
         format: Format,
+        /// Anonymize private host paths, filenames and titles with deterministic hashes.
+        #[arg(long)]
+        redact: bool,
     },
     /// Export a verified logical media and album catalog as JSON Lines.
     Catalog {
         #[arg(long)]
         job: PathBuf,
+        /// Skip full destination re-verification (still checks SHA-256 of every read JSON sidecar).
+        #[arg(long)]
+        skip_verify: bool,
     },
     /// Record a manual sidecar-to-media decision, preserving original evidence and planned paths.
     Resolve {
@@ -70,8 +116,15 @@ enum Command {
         #[arg(long)]
         media: i64,
     },
-    /// Create a separate baseline JPEG with a verified EXIF capture instant in UTC.
+    /// Create a separate JPEG derivative with a verified EXIF capture instant in UTC.
     RestoreDate {
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        media: i64,
+    },
+    /// Export a normalized XMP sidecar for any verified photo or video with a resolved sidecar.
+    ExportXmp {
         #[arg(long)]
         job: PathBuf,
         #[arg(long)]
@@ -85,10 +138,26 @@ enum Command {
     /// Show local engine capabilities and optional metadata tools on PATH.
     Doctor,
 }
-#[derive(Clone, ValueEnum)]
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Format {
     Jsonl,
     Sha256,
+    Csv,
+    Markdown,
+    Html,
+}
+
+impl From<Format> for engine::ReportFormat {
+    fn from(value: Format) -> Self {
+        match value {
+            Format::Jsonl => Self::Jsonl,
+            Format::Sha256 => Self::Sha256,
+            Format::Csv => Self::Csv,
+            Format::Markdown => Self::Markdown,
+            Format::Html => Self::Html,
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -99,12 +168,20 @@ fn main() -> Result<()> {
             account,
             inputs,
             consolidate_exact,
+            template,
         } => {
-            engine::plan_with_policy(&job, &destination, &inputs, &account, consolidate_exact)?;
+            engine::plan_with_options(
+                &job,
+                &destination,
+                &inputs,
+                &account,
+                consolidate_exact,
+                template.into(),
+            )?;
             println!("{}", engine::status(&job)?);
         }
-        Command::Migrate { job } => {
-            engine::migrate(&job)?;
+        Command::Migrate { job, profile } => {
+            engine::migrate_with_profile(&job, profile.into())?;
             println!("{}", engine::status(&job)?);
         }
         Command::Verify { job } => {
@@ -112,10 +189,14 @@ fn main() -> Result<()> {
             println!("{}", engine::status(&job)?);
         }
         Command::Status { job } => println!("{}", engine::status(&job)?),
-        Command::Report { job, format } => {
-            engine::report(&job, io::stdout().lock(), matches!(format, Format::Sha256))?
+        Command::Report {
+            job,
+            format,
+            redact,
+        } => engine::report_with_options(&job, io::stdout().lock(), format.into(), redact)?,
+        Command::Catalog { job, skip_verify } => {
+            engine::catalog_with_options(&job, io::stdout().lock(), skip_verify)?
         }
-        Command::Catalog { job } => engine::catalog(&job, io::stdout().lock())?,
         Command::Resolve {
             job,
             sidecar,
@@ -125,6 +206,7 @@ fn main() -> Result<()> {
             println!("{}", engine::status(&job)?);
         }
         Command::RestoreDate { job, media } => println!("{}", engine::restore_date(&job, media)?),
+        Command::ExportXmp { job, media } => println!("{}", engine::export_xmp(&job, media)?),
         Command::Audit { job } => engine::audit(&job, io::stdout().lock())?,
         Command::Doctor => {
             let version = |program: &str, arg: &str| {
@@ -142,8 +224,18 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-            "sqlite":"bundled","source_formats":["directory","zip/store","zip/deflate","tgz"],"exiftool_optional":version("exiftool","-ver"),"ffprobe_optional":version("ffprobe","-version")})
+                json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "sqlite": "bundled",
+                    "source_formats": ["directory", "zip/store", "zip/deflate", "tgz"],
+                    "report_formats": ["jsonl", "sha256", "csv", "markdown", "html"],
+                    "layout_templates": ["year-month", "year-month-day", "original-path"],
+                    "profiles": ["eco", "balanced", "performance"],
+                    "exiftool_optional": version("exiftool", "-ver"),
+                    "ffprobe_optional": version("ffprobe", "-version")
+                })
             );
         }
     }
