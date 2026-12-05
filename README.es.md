@@ -109,7 +109,7 @@ just audit          # cargo-deny + gitleaks
 just release-dry-run
 ```
 
-Consulta [Compilación](docs/development/building.md), [Testing](docs/development/testing.md), [Crear adaptadores](docs/development/creating-adapters.md), [Publicación local](docs/development/releasing.md), [Estado](docs/development/STATUS.md) y [Contexto IA](docs/development/AI_CONTEXT.md).
+Consulta [Compilación](docs/development/building.md), [Testing](docs/development/testing.md), [Crear adaptadores](docs/development/creating-adapters.md), [Publicación local](docs/development/releasing.md) y [Estado](docs/development/STATUS.md).
 
 ## Licencia e independencia
 

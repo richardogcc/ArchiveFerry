@@ -56,7 +56,6 @@ Building on `e03cc3b`, an independent audit identified and resolved real-world T
 - Added CSV (with formula-injection escaping), Markdown, and offline HTML report formats, `--redact` privacy mode, `catalog --skip-verify`, `ExecutionProfile` checkpoint batching, and destination free-space reporting in `status`.
 - Verification on macOS ARM64 (`just check`, `just test`, `just audit`): `cargo fmt`, `clippy -D warnings`, `cargo-deny`, `gitleaks`, **16 Rust unit tests**, and **23 Python E2E tests** all passed cleanly with zero warnings.
 - Local 10,000-file benchmark (`benchmarks/local.py --files 10000` on M4 Pro APFS): `plan` 0.238 s, `migrate` 68.286 s (down from 114.557 s, -40.4%), `verify` 0.876 s (down from 1.534 s, -42.9%), 10,000/10,000 verified.
-- Detailed module-by-module context is maintained in [AI_CONTEXT.md](AI_CONTEXT.md). Web/Tauri, Windows destination identity, SFTP, Immich API, and physical UGREEN NAS validation remain open.
 
 ## Full-stack milestone (unreleased)
 

@@ -109,7 +109,7 @@ just audit          # cargo-deny + gitleaks
 just release-dry-run
 ```
 
-See [Building](docs/development/building.md), [Testing](docs/development/testing.md), [Creating Adapters](docs/development/creating-adapters.md), [Releasing](docs/development/releasing.md), [Status](docs/development/STATUS.md), and [AI Context](docs/development/AI_CONTEXT.md).
+See [Building](docs/development/building.md), [Testing](docs/development/testing.md), [Creating Adapters](docs/development/creating-adapters.md), [Releasing](docs/development/releasing.md), and [Status](docs/development/STATUS.md).
 
 ## License & Independence
 

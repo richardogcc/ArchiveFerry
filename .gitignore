@@ -9,6 +9,15 @@
 /Imports/
 /Library/
 /Reports/
+/Derivatives/
+/Evidence/
+/Sidecars/
+/Albums/
+/Quarantine/
+/Originals/
+/State/
+.archiveferry-write.lock
+job.lock
 *.zip
 *.tgz
 *.tar.gz
@@ -17,3 +26,7 @@ __pycache__/
 node_modules/
 apps/web/dist/
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+AGENTS.md
+AI_CONTEXT.md
+docs/development/AI_CONTEXT.md
