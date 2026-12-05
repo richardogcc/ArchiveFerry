@@ -64,3 +64,5 @@ After migration, run `archiveferry catalog --job "$job" > "$job/catalog.jsonl"`.
 [UGREEN and Docker](docs/guides/ugreen-nas.md) · [Limits and recovery](docs/guides/verification.md) · [Threat model](docs/architecture/security-model.md) · [Development and validation](docs/development/STATUS.md) · [Competitor research](docs/research/competitive-analysis.md) · [Changelog](CHANGELOG.md)
 
 Run `just check`, `just test`, `just build` and `just audit` locally. The end-to-end checks require Python 3, the audit uses cargo-deny and Gitleaks. To remove the locally installed CLI run `cargo uninstall archiveferry`. Keep job data for later verification. Own code is [Apache-2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md).
+
+Local maintainers can build and validate a host package with `just release-dry-run`. [Release procedure](docs/development/releasing.md)

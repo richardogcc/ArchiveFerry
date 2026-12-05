@@ -12,3 +12,5 @@
 *.zip
 *.tgz
 *.tar.gz
+__pycache__/
+*.pyc

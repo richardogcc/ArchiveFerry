@@ -15,3 +15,7 @@ Both local Linux images completed plan, migrate, resume, verify and standalone s
 ## Preservation checkpoint
 
 Parent 6e67f2d. The 13 black-box tests now include two independent metadata sets and two album memberships for shared bytes, and explicit resolution with divergent GPS. Schema 2 allows shared paths. The current reader also opens schema 1 jobs in place. Old job files retain their original physical layout. Use a separate job for a new plan. Format, Clippy, release build, end-to-end suite and dependency audits passed. Next: package the CLI from a clean commit, verify the extracted package and compare checksums before publishing a prerelease.
+
+## Release candidate
+
+Parent 8d991f3. Reproduce the package gate with just release-dry-run at the release tag. Each host tarball embeds the commit, SBOM, notices and executable hash and runs the 13 synthetic black-box tests after extraction. The local GitHub CLI reports repository access without write:packages. GHCR is not configured in Docker. Publish checked GitHub release assets; retain the Dockerfile and Compose method for local builds. Next: verify remote asset digests and record the actual tested platforms.

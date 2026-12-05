@@ -14,3 +14,5 @@
 The first working CLI covers phase 1 for the tested local inputs. Byte-preserving transfer, conservative cross-part sidecar association and file-level resume are operational. The first container smoke tests cover both Linux architectures. See the development checkpoint for measured coverage.
 
 Phase 2 now includes content-addressed exact consolidation, explicit sidecar review and a verified logical catalog with album-folder references. Embedded metadata writing and advanced candidate reconciliation remain open.
+
+The initial experimental CLI has a local packaging and prerelease gate. Full stable criteria remain open, particularly validated embedded metadata restoration, advanced reconciliation, real NAS testing and the two graphical interfaces.

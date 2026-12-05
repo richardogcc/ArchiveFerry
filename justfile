@@ -16,3 +16,13 @@ test:
 audit:
     cargo deny check advisories licenses sources
     gitleaks git --redact
+
+package:
+    python3 scripts/package.py
+
+release-dry-run: check test audit package
+
+release version:
+    just check
+    just audit
+    python3 scripts/publish.py "{{version}}"
