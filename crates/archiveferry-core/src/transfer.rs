@@ -11,6 +11,8 @@ pub(crate) struct Target {
     pub(crate) root: PathBuf,
     identity: String,
     _handle: File,
+    directory_locked: bool,
+    used_posix_sync: std::cell::Cell<bool>,
 }
 impl Target {
     pub(crate) fn open(conn: &Connection) -> Result<Self> {
@@ -24,17 +26,91 @@ impl Target {
         );
         let root = PathBuf::from(root);
         let handle = File::open(&root)?;
-        handle
-            .try_lock()
-            .context("destination is busy or lacks locking support")?;
+        // Keep mutual exclusion with earlier local clients. macOS SMB rejects
+        // directory flock with EISDIR but supports locks on regular files.
+        let directory_locked = match handle.try_lock() {
+            Ok(()) => true,
+            Err(fs::TryLockError::Error(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::IsADirectory | io::ErrorKind::Unsupported
+                ) =>
+            {
+                false
+            }
+            Err(e) => return Err(e).context("destination directory is busy or inaccessible"),
+        };
         let target = Self {
             root,
             identity,
             _handle: handle,
+            directory_locked,
+            used_posix_sync: std::cell::Cell::new(false),
         };
         target.check()?;
         Ok(target)
     }
+    pub(crate) fn lock_files(&self, write: bool) -> Result<Option<File>> {
+        self.check()?;
+        let path = self.root.join(".archiveferry-write.lock");
+        let open_existing = || -> Result<File> {
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_file() && metadata.len() == 0,
+                "destination lock path is occupied"
+            );
+            Ok(fs::OpenOptions::new().read(true).write(write).open(&path)?)
+        };
+        let file = if write {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_existing()?,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            // Jobs written by older clients on a directory-locking filesystem
+            // may lack the sentinel; verification remains entirely read-only.
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && self.directory_locked => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e).context("destination lock unavailable"),
+                Ok(_) => open_existing()?,
+            }
+        };
+        if write {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .context("another process holds the destination lock")?;
+        self.check()?;
+        Ok(Some(file))
+    }
+    pub(crate) fn sync(&self, file: &File) -> io::Result<()> {
+        let result = file.sync_all();
+        #[cfg(target_os = "macos")]
+        if result.as_ref().is_err_and(crate::exclusive::unsupported) {
+            // SMB may reject Darwin F_FULLFSYNC while implementing POSIX fsync.
+            rustix::fs::fsync(file)?;
+            self.used_posix_sync.set(true);
+            return Ok(());
+        }
+        result
+    }
+
+    pub(crate) fn record_sync(&self, conn: &Connection) -> Result<()> {
+        if self.used_posix_sync.get() {
+            conn.execute("INSERT INTO events(operation,detail) SELECT 'sync-capability','destination accepted POSIX fsync; Darwin full sync unsupported' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='sync-capability')",[])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             paths::identity(&self.root)? == self.identity,
@@ -61,9 +137,11 @@ pub fn migrate(job: &Path) -> Result<()> {
     let target = Target::open(&conn)?;
     let result = (|| {
         replay(&conn, &target, false)?;
+        let _destination_guard = target.lock_files(true)?;
         replay(&conn, &target, true)?;
         Ok(())
     })();
+    target.record_sync(&conn)?;
     log_outcome(&conn, "migrate", &result)?;
     result
 }
@@ -100,7 +178,7 @@ fn replay(conn: &Connection, target: &Target, copy: bool) -> Result<()> {
             );
             seen += 1;
             if copy && let Some(relative) = output {
-                let result = publish(target, &relative, reader, e.size, &sha);
+                let result = publish(conn, target, &relative, reader, e.size, &sha);
                 if let Err(e) = result {
                     conn.execute(
                         "UPDATE entries SET state='failed',error=? WHERE id=?",
@@ -131,6 +209,7 @@ fn replay(conn: &Connection, target: &Target, copy: bool) -> Result<()> {
 }
 
 pub(crate) fn publish(
+    conn: &Connection,
     target: &Target,
     relative: &str,
     reader: &mut dyn io::Read,
@@ -139,45 +218,81 @@ pub(crate) fn publish(
 ) -> Result<()> {
     target.check()?;
     let path = paths::output(&target.root, relative, true)?;
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            ensure!(
-                content::stream(reader, size, &mut io::sink(), false)?.sha == sha,
-                "source changed during replay"
-            );
-            return check_file(&path, size, sha)
-                .context("existing output differs; refusing replacement");
+    let owned = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "existing output is not regular");
+            if check_file(&path, size, sha).is_ok() {
+                ensure!(
+                    content::stream(reader, size, &mut io::sink(), false)?.sha == sha,
+                    "source changed during replay"
+                );
+                crate::exclusive::finish(conn, relative)?;
+                return Ok(());
+            }
+            Some(
+                crate::exclusive::receipt(conn, relative, sha)?
+                    .context("existing output differs; refusing replacement")?,
+            )
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
-    }
+    };
     let parent = path.parent().context("missing output directory")?;
     ensure!(
-        fs2::available_space(parent)? >= size,
+        fs2::available_space(parent).context("querying destination free space")? >= size,
         "insufficient destination space"
     );
     let mut temp = tempfile::Builder::new()
         .prefix(".archiveferry-")
         .suffix(".partial")
-        .tempfile_in(parent)?;
+        .tempfile_in(parent)
+        .context("creating destination staging file")?;
     ensure!(
         content::stream(reader, size, &mut temp, false)?.sha == sha,
         "source changed during copy"
     );
-    temp.as_file().sync_all()?;
+    target
+        .sync(temp.as_file())
+        .context("syncing staged payload")?;
     check_file(temp.path(), size, sha).context("staged transfer verification")?;
     target.check()?;
-    temp.persist_noclobber(&path)
-        .context("no-clobber publication failed")?;
-    File::open(parent)?.sync_all()?;
+    let exclusive_copy = |staged: &Path, receipt: Option<&str>| {
+        crate::exclusive::publish(
+            conn,
+            target,
+            crate::exclusive::Copy {
+                relative,
+                path: &path,
+                staged,
+                sha,
+            },
+            receipt,
+        )
+    };
+    if let Some(identity) = owned.as_deref() {
+        exclusive_copy(temp.path(), Some(identity))?;
+    } else {
+        match temp.persist_noclobber(&path) {
+            Ok(_) => (),
+            Err(e) if crate::exclusive::unsupported(&e.error) => {
+                exclusive_copy(e.file.path(), None)?
+            }
+            Err(e) => return Err(e).context("no-clobber publication failed"),
+        }
+    }
+    target
+        .sync(&File::open(parent)?)
+        .context("syncing publication directory")?;
     target.check()?;
-    check_file(&path, size, sha).context("published transfer verification")
+    check_file(&path, size, sha).context("published transfer verification")?;
+    crate::exclusive::finish(conn, relative)
 }
 
 pub fn verify(job: &Path) -> Result<()> {
     let _guard = lock(job)?;
     let conn = db(job)?;
     let target = Target::open(&conn)?;
+    let _destination_guard = target.lock_files(false)?;
     let result = verify_entries(&conn, &target);
     log_outcome(&conn, "verify", &result)?;
     result

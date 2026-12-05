@@ -20,3 +20,5 @@ The initial experimental CLI has a local packaging and prerelease gate. Full sta
 Verified embedded capture-date restoration is available for a narrow baseline JPEG profile. Broader EXIF/XMP/QuickTime fields and formats remain open. Local and Docker checks are the current validation scope.
 
 The package gate now validates SPDX documents and the local test matrix includes recovery from a full Docker volume. The 10,000-entry baseline and GPTH Neo experiment are documented under benchmarks. Next preservation gate: indexed candidate evidence for truncated names and normalized Unicode.
+
+A local macOS-to-Samba integration now covers the mounted-share path end to end. Separate physical UGREEN and NFS acceptance remain open.

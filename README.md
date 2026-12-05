@@ -74,3 +74,5 @@ Local maintainers can build and validate a host package with `just release-dry-r
 [Compatibility matrix](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
 
 [Measured preservation comparison and 10,000-entry storage test](benchmarks/README.md)
+
+A local Samba server in Docker passed macOS SMB migration, resume, JPEG derivative and independent server-side hash verification. On shares that need exclusive-copy publication, wait for verification before indexing Library. Physical NAS testing remains pending.

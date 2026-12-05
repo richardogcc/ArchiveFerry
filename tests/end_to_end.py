@@ -212,6 +212,45 @@ class Migration(unittest.TestCase):
         self.assertEqual(values["verified_files"],120)
         self.assertEqual(len(list(self.dest.rglob("*.png"))),120)
 
+    def test_owned_partial_requires_the_recorded_identity_and_prefix(self):
+        (self.src/"file.png").write_bytes(b"abcdef")
+        self.plan(self.src)
+        row=self.rows()[0]
+        dest=self.dest/row["output"]
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"abX")
+        with sqlite3.connect(self.job/"inventory.sqlite") as db:
+            db.execute("CREATE TABLE partial_copies(output TEXT PRIMARY KEY, sha TEXT, identity TEXT)")
+            db.execute("INSERT INTO partial_copies VALUES(?,?,?)",(row["output"],row["sha256"],f"{dest.stat().st_dev}:{dest.stat().st_ino}"))
+        self.action("resume",ok=False)
+        self.assertEqual(dest.read_bytes(),b"abX")
+        dest.write_bytes(b"abc")
+        foreign=dest.with_name("replacement")
+        foreign.write_bytes(b"abc")
+        dest.rename(dest.with_name("old-partial"))
+        foreign.rename(dest)
+        self.action("resume",ok=False)
+        self.assertEqual(dest.read_bytes(),b"abc")
+        dest.unlink()
+        dest.with_name("old-partial").rename(dest)
+        self.action("resume")
+        self.assertEqual(dest.read_bytes(),b"abcdef")
+        with sqlite3.connect(self.job/"inventory.sqlite") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM partial_copies").fetchone()[0],0)
+
+    def test_destination_lock_conflict(self):
+        (self.src/"file.png").write_bytes(b"photo")
+        self.plan(self.src)
+        lock=self.dest/".archiveferry-write.lock"
+        lock.write_bytes(b"existing private file")
+        self.action("migrate",ok=False)
+        self.assertEqual(lock.read_bytes(),b"existing private file")
+        lock.write_bytes(b"")
+        with lock.open("r+b") as held:
+            fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self.action("migrate",ok=False)
+        self.action("resume")
+
     def test_existing_bytes_and_verify(self):
         (self.src/"file.png").write_bytes(b"first")
         self.plan(self.src)

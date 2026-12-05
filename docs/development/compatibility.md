@@ -6,7 +6,7 @@
 | Linux ARM64 / AMD64 CLI | supported in prerelease profile | Extracted Linux packages in local Docker Desktop; AMD64 under emulation |
 | Stored and Deflate ZIP / gzip TAR | supported in documented profile | CRC, truncation, duplicate paths, long names, sidecars across parts; other ZIP codecs and TAR special members fail closed |
 | Exact alias-scoped deduplication / sidecar association | supported in documented profile | Divergent metadata and two independent album memberships retained for one output |
-| Source or destination on mounted SMB/NFS | experimental | Requires stable identity, locking, sync and no-clobber publication; no physical NAS validation |
+| Source or destination on mounted SMB/NFS | experimental | macOS SMB client to containerized Samba: copy, resume, date derivative and server-side hashes passed. NFS and physical NAS validation pending |
 | Docker Compose CLI | experimental | Fresh container per operation, read-only inputs, local persistent state, verified Docker Desktop bind mounts |
 | JPEG EXIF restoration | experimental | Explicit separate derivative, JFIF/baseline single-scan profile, ExifTool 13.x, readback and original-byte reconstruction |
 | RAW, Live / Motion Photos, HEIC and video | byte copy | Special-format semantic playback and embedded writing unverified; unknown bytes preserved |

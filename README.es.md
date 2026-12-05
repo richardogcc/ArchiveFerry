@@ -59,3 +59,5 @@ Los mantenedores pueden crear y probar el paquete del equipo con `just release-d
 [Matriz de compatibilidad](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
 
 [Comparación con GPTH Neo y prueba de almacenamiento con 10.000 entradas](benchmarks/README.md)
+
+Probamos la migración SMB desde macOS a Samba en Docker, incluida la reanudación, una copia JPEG con fecha EXIF y la comprobación de hashes desde el servidor. Si el recurso requiere publicación por copia exclusiva, espera a que termine la verificación antes de indexar Library. Sigue pendiente la validación en un NAS físico.

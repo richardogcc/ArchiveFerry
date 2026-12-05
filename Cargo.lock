@@ -84,6 +84,7 @@ dependencies = [
  "fs2",
  "rawzip",
  "rusqlite",
+ "rustix",
  "same-file",
  "serde_json",
  "sha2",

@@ -2,6 +2,7 @@
 mod catalog;
 pub use catalog::{catalog, resolve};
 mod content;
+mod exclusive;
 mod jpeg;
 mod restore;
 pub use restore::restore_date;

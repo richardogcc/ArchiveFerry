@@ -38,3 +38,9 @@ docker compose run --rm archiveferry verify --job /state/primero
 ```
 
 Conserva las mismas rutas internas entre ejecuciones. Haz el respaldo del estado cuando todos los comandos hayan terminado. El contenedor ejecuta la CLI bajo demanda. La interfaz web, la certificación de modelos UGREEN y las pruebas de desconexión de un NAS real siguen pendientes.
+
+### Evidencia de SMB
+
+La prueba reproducible usa el cliente SMB de macOS contra Samba dentro de Docker, en la interfaz de bucle local. La CLI verificó originales y una copia con fecha restaurada. El servidor comprobó de forma independiente los tres SHA-256. Ejecuta `sh tests/smb/macos.sh` desde el repositorio tras compilar con `just build` e instalar ExifTool 13.x. Se prueban las operaciones del sistema de archivos. El modelo UGREEN, la versión concreta de UGOS y la indexación en Photos requieren una prueba en hardware.
+
+Algunos recursos rechazan el renombrado atómico sin sustitución. La CLI puede necesitar espacio para dos copias del archivo más grande durante la publicación. El nombre final puede ser visible antes de terminar. Espera al resultado de verify antes de indexar Library. Deja el archivo oculto de bloqueo en su sitio.

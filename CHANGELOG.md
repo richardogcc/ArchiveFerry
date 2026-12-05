@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Support macOS SMB shares with regular-file locking, audited POSIX fsync and no-replace exclusive publication. Resume checks the recorded file identity and existing byte prefix before appending.
 - Emit grammar-compliant SPDX identifiers and translate legacy Cargo license alternatives into SPDX expressions. Validate all platform SBOMs before publishing.
 
 ### Added

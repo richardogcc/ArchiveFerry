@@ -74,6 +74,7 @@ pub fn restore_date(job: &Path, media: i64) -> Result<Value> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
+    let _destination_guard = target.lock_files(true)?;
     let (path,sha,size,sidecar,evidence,evidence_size,evidence_sha,date):(String,String,i64,i64,String,i64,String,String)=
         conn.query_row("SELECT m.output,m.sha,m.size,s.id,s.output,s.size,s.sha,strftime('%Y:%m:%d %H:%M:%S',s.captured,'unixepoch')
             FROM entries m JOIN entries s ON s.media_id=m.id WHERE m.id=? AND m.kind='photo' AND s.captured IS NOT NULL AND m.state='verified' AND s.state='verified'",[media],
@@ -165,6 +166,7 @@ pub fn restore_date(job: &Path, media: i64) -> Result<Value> {
         params![media, out],
     )?;
     if let Err(e) = publish(
+        &conn,
         &target,
         &out,
         &mut result.as_slice(),
@@ -177,6 +179,7 @@ pub fn restore_date(job: &Path, media: i64) -> Result<Value> {
         )?;
         return Err(e);
     }
+    target.record_sync(&conn)?;
     conn.execute(
         "UPDATE restorations SET verified=1 WHERE media=? AND output=?",
         params![media, out],
