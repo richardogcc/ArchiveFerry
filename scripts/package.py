@@ -107,9 +107,14 @@ def main():
             [(Path.home(),"/build/home"),(Path.cwd(),"/build/source"),(work,"/build/work")])
         subprocess.run(["cargo","build","--locked","--release","-p","archiveferry"],env=env,check=True)
         shutil.copy2(target/"release/archiveferry",package/"archiveferry")
-        for f in ["LICENSE","NOTICE","README.md","README.es.md","THIRD_PARTY_NOTICES.md","CHANGELOG.md","docker-compose.yml"]:
+        for f in ["LICENSE","NOTICE","README.md","README.es.md","THIRD_PARTY_NOTICES.md","CHANGELOG.md","ROADMAP.md","docker-compose.yml"]:
             shutil.copyfile(f,package/f)
         shutil.copytree("docs",package/"docs")
+        shutil.copytree("benchmarks",package/"benchmarks")
+        for document in package.rglob("*.md"):
+            for target_link in re.findall(r"\]\(([^)#]+)\)",document.read_text()):
+                if "://" not in target_link:
+                    require((document.parent/target_link).exists(),f"Missing packaged link in {document.name}: {target_link}")
         collect_dependencies(package,host,commit,version,date,name)
         write_json(package/"platform.json",{"version":version,"commit":commit,"target":host,"rustc":rust.splitlines()[0],
                    "binary_sha256":sha(package/"archiveferry"),"signing":"unsigned","schema_reader":[1,2,3]})
