@@ -11,6 +11,35 @@ pub fn category(path: &str) -> &'static str {
     }
 }
 
+pub fn signature(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+    {
+        return Some("photo");
+    }
+    if bytes.starts_with(b"RIFF") {
+        return match bytes.get(8..12) {
+            Some(b"WEBP") => Some("photo"),
+            Some(b"AVI ") => Some("video"),
+            _ => None,
+        };
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return match bytes.get(8..12) {
+            Some(b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"avif" | b"avis") => {
+                Some("photo")
+            }
+            Some(b"mp41" | b"mp42" | b"qt  " | b"avc1") => Some("video"),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub struct Sidecar {
     pub kind: &'static str,
     pub target: Option<String>,

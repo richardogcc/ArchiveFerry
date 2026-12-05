@@ -51,7 +51,13 @@ ArchiveFerry copies the files you received from Google Takeout to a local or mou
 | `Evidence/` | Original JSON, unknown files, hidden files and auxiliary bytes. |
 | Private job and JSON Lines report | Source account, part, path, ordinal, original names, content hashes, sidecar match, status, errors and output mapping. Directory entries are recorded as structural records. |
 
-Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, ExifTool restoration, automatic consolidation, cross-export incremental matching, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
+Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, ExifTool restoration, advanced incremental change tracking, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
+
+## Metadata, albums and exact duplicates
+
+Use `archiveferry plan --consolidate-exact` with the usual plan arguments to share a physical output for identical bytes in the same account, date folder and extension. This optional layout uses content-based filenames and can reuse outputs across exports with the same account alias. Each input retains a row, provenance and separate metadata. The default keeps separate copies. Selected JPEG, PNG, GIF, TIFF, WebP, AVI and ISO media signatures supplement extension-based classification.
+
+After migration, run `archiveferry catalog --job "$job" > "$job/catalog.jsonl"`. This verifies the destination, exports separate media records, preserves both provider and EXIF GPS alternatives, and records folder membership where exactly one album metadata marker is present. Use `archiveferry resolve --job "$job" --sidecar 12 --media 8` with IDs from your report to persist a reviewed relationship. This changes the catalog association and leaves planned filenames intact. [Review and recovery guide](docs/guides/metadata-recovery.md)
 
 ## Operations
 

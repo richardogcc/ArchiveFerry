@@ -1,4 +1,6 @@
 //! Persistent local plans for immutable exports.
+mod catalog;
+pub use catalog::{catalog, resolve};
 mod content;
 mod metadata;
 mod paths;
@@ -20,7 +22,10 @@ pub(crate) fn db(job: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     ensure!(
-        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1,
+        matches!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            1 | 2
+        ),
         "unsupported inventory schema"
     );
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
@@ -37,6 +42,16 @@ pub(crate) fn lock(job: &Path) -> Result<fs::File> {
 }
 
 pub fn plan(job: &Path, destination: &Path, inputs: &[PathBuf], account: &str) -> Result<()> {
+    plan_with_policy(job, destination, inputs, account, false)
+}
+
+pub fn plan_with_policy(
+    job: &Path,
+    destination: &Path,
+    inputs: &[PathBuf],
+    account: &str,
+    consolidate: bool,
+) -> Result<()> {
     ensure!(
         !inputs.is_empty() && !account.trim().is_empty(),
         "provide an input and account alias"
@@ -86,7 +101,7 @@ pub fn plan(job: &Path, destination: &Path, inputs: &[PathBuf], account: &str) -
         "INSERT INTO job(destination,identity,account,engine) VALUES(?,?,?,?)",
         params![dst.to_str(), identity, account, env!("CARGO_PKG_VERSION")],
     )?;
-    if let Err(e) = inventory(&mut conn, &roots, account) {
+    if let Err(e) = inventory(&mut conn, &roots, account, consolidate) {
         conn.execute(
             "INSERT INTO events(operation,detail) VALUES('plan-error',?)",
             [format!("{e:#}")],
@@ -96,7 +111,12 @@ pub fn plan(job: &Path, destination: &Path, inputs: &[PathBuf], account: &str) -
     Ok(())
 }
 
-fn inventory(conn: &mut Connection, roots: &[PathBuf], account: &str) -> Result<()> {
+fn inventory(
+    conn: &mut Connection,
+    roots: &[PathBuf],
+    account: &str,
+    consolidate: bool,
+) -> Result<()> {
     let tx = conn.transaction()?;
     for path in roots {
         let part = path.to_str().context("invalid root")?;
@@ -106,6 +126,7 @@ fn inventory(conn: &mut Connection, roots: &[PathBuf], account: &str) -> Result<
         source::visit(path, &mut |e, reader| {
             let category = metadata::category(e.name);
             let digest = content::stream(reader, e.size, &mut io::sink(), category == "json")?;
+            let category = metadata::signature(&digest.prefix).unwrap_or(category);
             let sidecar = (category == "json" && !e.directory)
                 .then(|| metadata::Sidecar::parse(e.name, &digest.json));
             let kind = if e.directory {
@@ -115,7 +136,27 @@ fn inventory(conn: &mut Connection, roots: &[PathBuf], account: &str) -> Result<
             };
             let key =
                 blake3::hash(&serde_json::to_vec(&(account, part, e.name, e.ordinal))?).to_hex();
-            let output = (!e.directory).then(|| metadata::output_name(e.name, key.as_str()));
+            let output = (!e.directory).then(|| {
+                if consolidate {
+                    let namespace = blake3::hash(account.as_bytes()).to_hex();
+                    let extension = e
+                        .name
+                        .rsplit('/')
+                        .next()
+                        .and_then(|n| n.rsplit_once('.'))
+                        .map(|(_, x)| x.to_ascii_lowercase())
+                        .filter(|x| x.len() <= 10 && x.bytes().all(|b| b.is_ascii_alphanumeric()))
+                        .unwrap_or_default();
+                    let name = format!("{}-{}", &namespace[..16], digest.sha);
+                    if extension.is_empty() {
+                        name
+                    } else {
+                        format!("{name}.{extension}")
+                    }
+                } else {
+                    metadata::output_name(e.name, key.as_str())
+                }
+            });
             insert.execute(params![
                 part_id,
                 e.name,
@@ -139,6 +180,19 @@ fn inventory(conn: &mut Connection, roots: &[PathBuf], account: &str) -> Result<
         .with_context(|| format!("scanning {part:?}"))?;
     }
     tx.execute_batch(include_str!("reconcile.sql"))?;
+    tx.execute(
+        "INSERT INTO events(operation,detail) VALUES('duplicates',?)",
+        [if consolidate {
+            "consolidate-exact"
+        } else {
+            "keep-all"
+        }],
+    )?;
+    let conflict:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE output IS NOT NULL GROUP BY output HAVING min(sha)<>max(sha) OR min(size)<>max(size))",[],|r|r.get(0))?;
+    ensure!(
+        !conflict,
+        "conflicting output identities; plan cannot execute"
+    );
     tx.execute("UPDATE job SET ready=1", [])?;
     tx.execute(
         "INSERT INTO events(operation,detail) VALUES('plan','inventory complete')",

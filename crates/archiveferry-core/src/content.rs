@@ -6,6 +6,7 @@ pub struct Content {
     pub sha: String,
     pub blake: String,
     pub json: Vec<u8>,
+    pub prefix: Vec<u8>,
 }
 
 pub fn stream(
@@ -17,6 +18,7 @@ pub fn stream(
     let mut sha = Sha256::new();
     let mut blake = blake3::Hasher::new();
     let mut json = Vec::new();
+    let mut prefix = Vec::with_capacity(32);
     let mut copied = 0;
     let mut buf = [0; 64 * 1024];
     loop {
@@ -27,6 +29,7 @@ pub fn stream(
         copied += n as u64;
         ensure!(copied <= size, "member exceeds declared size");
         let chunk = &buf[..n];
+        prefix.extend_from_slice(&chunk[..(32 - prefix.len()).min(n)]);
         sha.update(chunk);
         blake.update(chunk);
         out.write_all(chunk)?;
@@ -42,5 +45,6 @@ pub fn stream(
         sha: format!("{:x}", sha.finalize()),
         blake: blake.finalize().to_hex().to_string(),
         json,
+        prefix,
     })
 }

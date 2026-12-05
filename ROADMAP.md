@@ -12,3 +12,5 @@
 | 7. Distribution | Verify dependency obligations, packages, SBOM, checksums, benchmark methodology, local release and supported targets. |
 
 The first working CLI covers phase 1 for the tested local inputs. Byte-preserving transfer, conservative cross-part sidecar association and file-level resume are operational. The first container smoke tests cover both Linux architectures. See the development checkpoint for measured coverage.
+
+Phase 2 now includes content-addressed exact consolidation, explicit sidecar review and a verified logical catalog with album-folder references. Embedded metadata writing and advanced candidate reconciliation remain open.

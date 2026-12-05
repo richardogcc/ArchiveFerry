@@ -11,3 +11,7 @@ The research checkpoint is d692116. Reproduce this implementation by checking ou
 - Next acceptance gate: indexed duplicate/reference reporting, explicit sidecar review, persistent album manifests and verified normalized metadata. See ROADMAP.md for later gates.
 
 Both local Linux images completed plan, migrate, resume, verify and standalone sha256sum verification as a non-root user with the network disabled. The host test used a container-local tmpfs and synthetic bytes. NAS bind mounts remain a separate validation gate.
+
+## Preservation checkpoint
+
+Parent 6e67f2d. The 13 black-box tests now include two independent metadata sets and two album memberships for shared bytes, and explicit resolution with divergent GPS. Schema 2 allows shared paths. The current reader also opens schema 1 jobs in place. Old job files retain their original physical layout. Use a separate job for a new plan. Format, Clippy, release build, end-to-end suite and dependency audits passed. Next: package the CLI from a clean commit, verify the extracted package and compare checksums before publishing a prerelease.

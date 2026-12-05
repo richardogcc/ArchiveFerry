@@ -1,12 +1,10 @@
 """Black-box preservation and recovery checks. Only generated inputs in a private tempdir."""
-import gzip
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -90,6 +88,44 @@ class Migration(unittest.TestCase):
         t.unlink()
         self.action("verify")
         self.assertEqual(len(self.action("report","--format","sha256").splitlines()),7)
+
+    def test_shared_contents_preserve_logical_records(self):
+        for folder in ("album-one","album-two"):
+            location=self.src/folder
+            location.mkdir()
+            (location/"pic.jpg").write_bytes(b"same")
+            (location/"metadata.json").write_text(json.dumps({"albumData":{},"title":folder}))
+            (location/"pic.jpg.json").write_text(json.dumps({"title":"pic.jpg","description":folder,"photoTakenTime":{"timestamp":"946684800"}}))
+        self.plan("--consolidate-exact",self.src)
+        self.action("migrate")
+        status=json.loads(self.action("status"))["counts"]
+        self.assertEqual(status["shared_output_references"],1)
+        self.assertEqual(status["physical_files"],5)
+        items=[json.loads(line) for line in self.action("catalog").splitlines()]
+        media=[r for r in items if r["kind"]=="photo"]
+        self.assertEqual(len(media),2)
+        self.assertEqual(media[0]["output"],media[1]["output"])
+        self.assertNotEqual(media[0]["key"],media[1]["key"])
+        self.assertNotEqual(media[0]["album_entry_id"],media[1]["album_entry_id"])
+        self.assertEqual({m["metadata"]["description"] for m in media},{"album-one","album-two"})
+        self.assertEqual(len(self.action("report","--format","sha256").splitlines()),5)
+
+    def test_manual_resolution_preserves_alternatives(self):
+        (self.src/"image").write_bytes(b"\x89PNG\r\n\x1a\nsynthetic")
+        (self.src/"truncated.json").write_text(json.dumps({"title":"image","photoTakenTime":{"timestamp":"42"},"geoData":{"latitude":0},"geoDataExif":{"latitude":12}}))
+        self.plan(self.src)
+        self.action("migrate")
+        rows=self.rows()
+        photo=next(r for r in rows if r["kind"]=="photo")
+        auxiliary=next(r for r in rows if r["kind"]=="sidecar")
+        self.action("resolve","--sidecar",auxiliary["id"],"--media",photo["id"])
+        record=json.loads(self.action("catalog"))
+        self.assertEqual(record["metadata"]["rule"],"manual")
+        self.assertEqual(record["metadata"]["provider_gps"]["latitude"],0)
+        self.assertEqual(record["metadata"]["exif_gps"]["latitude"],12)
+        self.assertEqual(record["output"],photo["output"])
+        (self.dest/auxiliary["output"]).write_bytes(b"altered")
+        self.action("catalog",ok=False)
 
     def test_existing_bytes_and_verify(self):
         (self.src/"file.png").write_bytes(b"first")

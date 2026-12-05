@@ -27,6 +27,9 @@ enum Command {
         /// A single export/account per job. Supply all its parts together.
         #[arg(long, default_value = "local")]
         account: String,
+        /// Share a physical output for identical bytes in the same account, date bucket and extension.
+        #[arg(long)]
+        consolidate_exact: bool,
         #[arg(required=true,num_args=1..)]
         inputs: Vec<PathBuf>,
     },
@@ -53,6 +56,20 @@ enum Command {
         #[arg(long, value_enum, default_value = "jsonl")]
         format: Format,
     },
+    /// Export a verified logical media and album catalog as JSON Lines.
+    Catalog {
+        #[arg(long)]
+        job: PathBuf,
+    },
+    /// Record a manual sidecar-to-media decision, preserving original evidence and planned paths.
+    Resolve {
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        sidecar: i64,
+        #[arg(long)]
+        media: i64,
+    },
     /// Show local engine capabilities and optional metadata tools on PATH.
     Doctor,
 }
@@ -69,8 +86,9 @@ fn main() -> Result<()> {
             destination,
             account,
             inputs,
+            consolidate_exact,
         } => {
-            engine::plan(&job, &destination, &inputs, &account)?;
+            engine::plan_with_policy(&job, &destination, &inputs, &account, consolidate_exact)?;
             println!("{}", engine::status(&job)?);
         }
         Command::Migrate { job } => {
@@ -84,6 +102,15 @@ fn main() -> Result<()> {
         Command::Status { job } => println!("{}", engine::status(&job)?),
         Command::Report { job, format } => {
             engine::report(&job, io::stdout().lock(), matches!(format, Format::Sha256))?
+        }
+        Command::Catalog { job } => engine::catalog(&job, io::stdout().lock())?,
+        Command::Resolve {
+            job,
+            sidecar,
+            media,
+        } => {
+            engine::resolve(&job, sidecar, media)?;
+            println!("{}", engine::status(&job)?);
         }
         Command::Doctor => {
             let version = |program: &str, arg: &str| {
