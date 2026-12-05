@@ -3,76 +3,114 @@
 # ArchiveFerry
 
 **Migrate everything. Lose nothing. Verify everything.**
-[Castellano](README.es.md) · [Takeout to UGREEN](docs/guides/ugreen-nas.md) · [Roadmap](ROADMAP.md)
 
-ArchiveFerry copies the files you received from Google Takeout to a local or mounted directory. This experimental Rust CLI keeps media, original JSON and auxiliary files. It records each input, even when two entries have identical names or bytes. A private SQLite job connects each source path to its final path and SHA-256. No account login is required.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-133b42.svg)](LICENSE) [![Prerelease](https://img.shields.io/badge/Release-v0.1.0--alpha.3-1d7a6e.svg)](https://github.com/richardogcc/ArchiveFerry/releases)
 
-## First migration on macOS
+[Castellano](README.es.md) · [Getting Started](docs/guides/getting-started.md) · [Google Photos → UGREEN NAS](docs/guides/ugreen-nas.md) · [CLI Reference](docs/guides/cli-reference.md) · [Compatibility Matrix](docs/development/compatibility.md) · [Roadmap](ROADMAP.md)
 
-1. Install Git, the Xcode command line tools and Rust via rustup. Clone and build the pinned sources. Cargo needs network access for the initial build.
+Open-source, privacy-first, cross-platform media migration and preservation engine built in Rust. ArchiveFerry migrates Google Takeout (ZIP, TGZ, unpacked directories), local folders, and read-only Apple Photos libraries to local disks, mounted NAS shares (UGREEN, Synology, QNAP, TrueNAS), SFTP, and Immich — keeping originals immutable, retaining every logical record, and verifying every output by SHA-256.
 
-   ```sh
-   git clone https://github.com/richardogcc/ArchiveFerry.git
-   cd ArchiveFerry
-   cargo install --locked --path crates/archiveferry-cli
-   archiveferry doctor
-   ```
+## Table of Contents
 
-2. Download **every part of one export from one account**. Create a dedicated destination and a private state parent on the computer. These example paths assume the ZIPs are in `~/Downloads/photos-export/`.
+- [Core Principles](#core-principles)
+- [Implemented Features](#implemented-features)
+- [Installation](#installation)
+- [Quick Start (CLI)](#quick-start-cli)
+- [Web UI, Docker & Desktop App](#web-ui-docker--desktop-app)
+- [Documentation](#documentation)
+- [Local Development & Verification](#local-development--verification)
+- [License & Independence](#license--independence)
 
-   ```sh
-   mkdir -p "$HOME/Pictures/Ferry" "$HOME/ArchiveFerry-jobs"
-   job="$HOME/ArchiveFerry-jobs/first"
-   dest="$HOME/Pictures/Ferry"
-   archiveferry plan --job "$job" --destination "$dest" --account family "$HOME"/Downloads/photos-export/*.zip
-   archiveferry report --job "$job"
-   ```
+## Core Principles
 
-   Use explicit TGZ paths or an unpacked directory in place of the ZIP arguments. Pass archive files individually. A directory input copies its contents as ordinary files, including any archives inside it. Planning reads and hashes the entire export. It writes only the new local job.
+- **Immutable sources:** Input archives and folders are opened read-only and never modified or moved.
+- **Zero silent loss:** Every entry (media, JSON sidecars, albums, auxiliaries, and quarantined errors) is inventoried in private local SQLite.
+- **No silent ambiguity:** Ambiguous or conflicting sidecars are never applied automatically; review them via CLI (`conflicts`, `resolve --interactive`), Web UI, or Desktop app.
+- **No silent overwrites:** Publication uses staged `.partial` verification, atomic no-clobber rename (or journaled exclusive creation on SMB), and destination mount-identity verification (`dev:ino`).
+- **Local-first privacy:** No telemetry, no subscriptions, no remote CI/CD. Reports support `--redact` anonymization.
 
-3. Review the counts and output paths. Use a destination with room for all planned file bytes. Run the approved plan, then verify. Exit code 0 indicates command success. A changed input, inaccessible destination or differing preexisting file stops migration.
+## Implemented Features
 
-   ```sh
-   archiveferry migrate --job "$job"
-   archiveferry verify --job "$job"
-   archiveferry status --job "$job"
-   archiveferry report --job "$job" --format sha256 > "$job/SHA256SUMS"
-   (cd "$dest" && shasum -a 256 -c "$job/SHA256SUMS")
-   ```
+- **Direct archive streaming:** Reads multipart ZIP (`STORE`/`DEFLATE`), TGZ/TAR.GZ (including PAX `size` > 8 GiB, `hdrcharset`, xattrs, global PAX headers), directories, and read-only `.photoslibrary/originals/`.
+- **Indexed Google Takeout reconciliation:** Exact, macOS NFD/NFC Unicode (`exact-unicode`), truncated `.supplemental-meta*.json`, numbered `(1)` collision swaps, 46-char truncation, and modern album `metadata.json` detection.
+- **Metadata restoration & inspection:** Persistent ExifTool (`-stay_open`) batch restoration (`restore-batch`) preserving valid existing EXIF, restoring missing EXIF/IPTC/XMP/QuickTime/GPS/descriptions/favorites into `Derivatives/`, normalized `export-xmp` sidecars for RAW and Motion Photos, Live Photo pairing, and optional bounded `ffprobe` stream inspection (`inspect`).
+- **Deduplication, albums & incremental sync:** Non-destructive `--consolidate-exact`, perceptual dHash analysis (`dedup --perceptual`), dedicated `Albums/` manifests (`export-albums`), and cross-job incremental reuse (`plan --previous-job`, `diff` without auto-deleting destination files).
+- **Multi-format auditable reports:** `jsonl`, `sha256`, `csv` (formula-injection safe), `markdown`, and offline `html` (XSS-escaped) with optional `--redact`.
+- **Three interfaces over one Rust engine:** Autonomous CLI (`archiveferry`), authenticated local Axum Web UI (`archiveferry-server` + React/TypeScript), and Tauri v2 Desktop app (`apps/desktop`) with English/Castellano and Light/Dark themes.
 
-4. If interrupted, restore the original inputs and mount, then run `archiveferry resume --job "$job"`. Existing outputs are reread, and equal files keep their timestamps. A hard interruption may leave an unreferenced hidden partial file. Keep the export, job directory and a separate verified backup. Review actual media playback and metadata before making retention decisions.
+## Installation
 
-## What the outputs mean
+### From Prebuilt GitHub Releases (macOS ARM64, Linux ARM64/AMD64)
 
-| Output | Contents |
-|---|---|
-| `Library/YYYY/MM` | Media recognized by extension with a unique, same-directory Takeout sidecar and matching JSON title. The month is in UTC. |
-| `Library/Unknown-Date` | Other recognized media. Download time is never substituted. |
-| `Evidence/` | Original JSON, unknown files, hidden files and auxiliary bytes. |
-| Private job and JSON Lines report | Source account, part, path, ordinal, original names, content hashes, sidecar match, status, errors and output mapping. Directory entries are recorded as structural records. |
+Download the tarball and `.sha256` file from [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases) and verify integrity before unpacking:
 
-Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, broader embedded-tag restoration, advanced incremental change tracking, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
+```sh
+shasum -a 256 -c archiveferry-0.1.0-alpha.3-aarch64-apple-darwin.sha256
+tar -xzf archiveferry-0.1.0-alpha.3-aarch64-apple-darwin.tar.gz
+```
 
-## Metadata, albums and exact duplicates
+Release archives are currently unsigned. Do not disable OS security protections; build from the audited source tag if local policy requires signed binaries.
 
-Use `archiveferry plan --consolidate-exact` with the usual plan arguments to share a physical output for identical bytes in the same account, date folder and extension. This optional layout uses content-based filenames and can reuse outputs across exports with the same account alias. Each input retains a row, provenance and separate metadata. The default keeps separate copies. Selected JPEG, PNG, GIF, TIFF, WebP, AVI and ISO media signatures supplement extension-based classification.
+### From Source
 
-After migration, run `archiveferry catalog --job "$job" > "$job/catalog.jsonl"`. This verifies the destination, exports separate media records, preserves both provider and EXIF GPS alternatives, and records folder membership where exactly one album metadata marker is present. Use `archiveferry resolve --job "$job" --sidecar 12 --media 8` with IDs from your report to persist a reviewed relationship. This changes the catalog association and leaves planned filenames intact. [Review and recovery guide](docs/guides/metadata-recovery.md)
+Requires Rust `1.96.0` (pinned in `rust-toolchain.toml`). Optional runtime tools: `exiftool` (12.x+), `ffprobe`, `ffmpeg`.
 
-## Restore a missing capture date
+```sh
+git clone https://github.com/richardogcc/ArchiveFerry.git
+cd ArchiveFerry
+cargo install --locked --path crates/archiveferry-cli
+archiveferry doctor
+```
 
-With ExifTool 13.x installed, select a verified, metadata-free baseline JPEG and a resolved Takeout capture time. Run `archiveferry restore-date --job "$job" --media 8` with its real report ID. The CLI writes a separate file under Derivatives, records UTC explicitly, reads the EXIF tags back and compares every byte outside the added EXIF segment. Original files stay available in Library. Subsequent verify and SHA-256 manifests include the derivative. [Limits, audit and recovery](docs/guides/metadata-recovery.md)
+Uninstall with `cargo uninstall archiveferry`. Check for new releases manually with `archiveferry check-update` (opt-in, no telemetry, never auto-installs).
 
-## Operations
+## Quick Start (CLI)
 
-[UGREEN and Docker](docs/guides/ugreen-nas.md) · [Limits and recovery](docs/guides/verification.md) · [Threat model](docs/architecture/security-model.md) · [Development and validation](docs/development/STATUS.md) · [Competitor research](docs/research/competitive-analysis.md) · [Changelog](CHANGELOG.md)
+```sh
+mkdir -p "$HOME/ArchiveFerry-jobs" "$HOME/Pictures/Ferry"
+job="$HOME/ArchiveFerry-jobs/first"
+dest="$HOME/Pictures/Ferry"
 
-Run `just check`, `just test`, `just build` and `just audit` locally. The end-to-end checks require Python 3, the audit uses cargo-deny and Gitleaks. To remove the locally installed CLI run `cargo uninstall archiveferry`. Keep job data for later verification. Own code is [Apache-2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md).
+archiveferry plan --job "$job" --destination "$dest" --account family --template year-month "$HOME"/Downloads/takeout-*.zip
+archiveferry status --job "$job"
+archiveferry conflicts --job "$job"
+archiveferry migrate --job "$job" --profile balanced --progress
+archiveferry verify --job "$job" --workers 2
+archiveferry export-albums --job "$job" --mode manifests
+archiveferry restore-batch --job "$job"
+archiveferry report --job "$job" --format html > "$job/report.html"
+archiveferry report --job "$job" --format sha256 > "$job/SHA256SUMS"
+(cd "$dest" && shasum -a 256 -c "$job/SHA256SUMS")
+```
 
-Local maintainers can build and validate a host package with `just release-dry-run`. [Release procedure](docs/development/releasing.md)
+## Web UI, Docker & Desktop App
 
-[Compatibility matrix](docs/development/compatibility.md) · [GitHub Releases](https://github.com/richardogcc/ArchiveFerry/releases)
+- **Local Web UI:** Build `apps/web` (`just web-build`), then run `archiveferry-server --allow-root /imports --allow-root /destination --allow-root /state --static-dir apps/web/dist` and open `http://127.0.0.1:8787`.
+- **Docker CLI / Web:** See [Docker Guide](docs/guides/docker.md) and [docker-compose.yml](docker-compose.yml).
+- **Desktop (Tauri v2):** Shares `apps/web` directly over `archiveferry-core`. Validate locally with `just desktop-check`.
 
-[Measured preservation comparison and 10,000-entry storage test](benchmarks/README.md)
+## Documentation
 
-A local Samba server in Docker passed macOS SMB migration, resume, JPEG derivative and independent server-side hash verification. On shares that need exclusive-copy publication, wait for verification before indexing Library. Physical NAS testing remains pending.
+- User Guides: [Getting Started](docs/guides/getting-started.md) · [Google Takeout](docs/guides/google-takeout.md) · [UGREEN NAS](docs/guides/ugreen-nas.md) · [Synology](docs/guides/synology.md) · [QNAP](docs/guides/qnap.md) · [TrueNAS](docs/guides/truenas.md) · [Immich](docs/guides/immich.md) · [Docker](docs/guides/docker.md) · [macOS](docs/guides/macos.md) · [Windows](docs/guides/windows.md) · [Linux](docs/guides/linux.md)
+- Deep Dives: [Metadata Recovery](docs/guides/metadata-recovery.md) · [Deduplication](docs/guides/deduplication.md) · [Incremental Migrations](docs/guides/incremental-migrations.md) · [Verification](docs/guides/verification.md) · [Disaster Recovery](docs/guides/disaster-recovery.md) · [Configuration](docs/guides/configuration.md) · [CLI Reference](docs/guides/cli-reference.md) · [Troubleshooting](docs/troubleshooting/common-issues.md)
+- Architecture & Research: [Overview](docs/architecture/overview.md) · [Data Model](docs/architecture/data-model.md) · [Migration Engine](docs/architecture/migration-engine.md) · [Security Model](docs/architecture/security-model.md) · [Competitive Analysis](docs/research/competitive-analysis.md) · [Benchmarks](benchmarks/README.md)
+
+## Local Development & Verification
+
+No CI/CD or GitHub Actions are used. Run all gates locally:
+
+```sh
+just check          # rustfmt + clippy -D warnings
+just test           # 26 Rust unit tests + 28 Python E2E tests
+just build          # locked release build (CLI + Web server)
+just web-build      # TypeScript + Vite build for shared UI
+just desktop-check  # Tauri v2 desktop verification
+just audit          # cargo-deny + gitleaks
+just release-dry-run
+```
+
+See [Building](docs/development/building.md), [Testing](docs/development/testing.md), [Creating Adapters](docs/development/creating-adapters.md), [Releasing](docs/development/releasing.md), [Status](docs/development/STATUS.md), and [AI Context](docs/development/AI_CONTEXT.md).
+
+## License & Independence
+
+Own code is licensed under [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). ArchiveFerry is an independent open-source project and is not affiliated with Google, Apple, UGREEN, Synology, QNAP, TrueNAS, or Immich.

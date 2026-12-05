@@ -1,0 +1,22 @@
+[package]
+name = "archiveferry-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Local-first authenticated Axum web interface for ArchiveFerry"
+
+[dependencies]
+anyhow.workspace = true
+archiveferry-core = { path = "../archiveferry-core" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+constant_time_eq = "0.4"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

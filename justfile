@@ -8,6 +8,12 @@ check:
 build:
     cargo build --workspace --release --locked
 
+web-build:
+    npm --prefix apps/web run build
+
+desktop-check: web-build
+    cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
+
 test:
     cargo test --workspace --locked
     cargo build --locked

@@ -57,3 +57,11 @@ Building on `e03cc3b`, an independent audit identified and resolved real-world T
 - Verification on macOS ARM64 (`just check`, `just test`, `just audit`): `cargo fmt`, `clippy -D warnings`, `cargo-deny`, `gitleaks`, **16 Rust unit tests**, and **23 Python E2E tests** all passed cleanly with zero warnings.
 - Local 10,000-file benchmark (`benchmarks/local.py --files 10000` on M4 Pro APFS): `plan` 0.238 s, `migrate` 68.286 s (down from 114.557 s, -40.4%), `verify` 0.876 s (down from 1.534 s, -42.9%), 10,000/10,000 verified.
 - Detailed module-by-module context is maintained in [AI_CONTEXT.md](AI_CONTEXT.md). Web/Tauri, Windows destination identity, SFTP, Immich API, and physical UGREEN NAS validation remain open.
+
+## Full-stack milestone (unreleased)
+
+- Implemented quarantine mode (`--quarantine-errors`, `Quarantine/quarantine-*.jsonl`), persistent ExifTool `-stay_open` batch metadata restoration (`restore-batch`), Live/Motion Photo inspection (`inspect`), dedicated `Albums/` export (`export-albums`), non-destructive perceptual dHash analysis (`dedup --perceptual`), and cross-job incremental sync (`plan --previous-job`, `diff`).
+- Implemented parallel destination verification (`verify --workers`), cooperative cancellation, bandwidth throttling, Windows native `GetFileInformationByHandle` identity, TOML `--config`, interactive conflict resolution (`resolve --interactive`), shell completions, `check-update`, and documented exit codes (`0/1/2/3/4/130`).
+- Implemented read-only Apple Photos (`.photoslibrary/originals/`), Immich REST API (`push-immich`, env-only API key via stdin), and OpenSSH SFTP (`push-sftp`) adapters.
+- Built `crates/archiveferry-server` (Axum with constant-time bearer auth, CSRF protection, `--allow-root` confinement, `/health`), shared bilingual EN/ES light/dark React+TypeScript UI (`apps/web`), hardened Web/CLI `Dockerfile` + `docker-compose.yml`, and Tauri v2 desktop app (`apps/desktop`, verified with `cargo clippy --locked -D warnings`).
+- Completed all 29 operational documentation guides and refreshed `README.md` / `README.es.md` with zero CI/CD and honest hardware-validation boundaries (physical UGREEN/Synology/QNAP/TrueNAS hardware, native Windows execution, macOS Intel, and signing certificates remain explicitly open).

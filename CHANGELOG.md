@@ -11,6 +11,10 @@
 - CSV (with formula-injection escaping), Markdown, and offline standalone HTML report formats, plus `--redact` privacy anonymization and destination free-space reporting in `status`.
 - Checkpoint/sync batching profiles (`migrate --profile eco|balanced|performance`), lazy ZIP/file skipping for already-verified entries on `resume`, and `catalog --skip-verify`.
 - 16 Rust unit tests across core modules, expanded security model documentation, ADR 0002, and `docs/development/AI_CONTEXT.md`.
+- Quarantine mode (`plan --quarantine-errors`, `Quarantine/quarantine-*.jsonl`), persistent ExifTool `-stay_open` batch restoration (`restore-batch`), Live/Motion Photo + `ffprobe` inspection (`inspect`), `export-albums`, perceptual `dedup`, and incremental `plan --previous-job` + `diff`.
+- Parallel verification (`verify --workers`), bandwidth pacing, cooperative cancellation, Windows native `GetFileInformationByHandle` destination identity, TOML `--config`, shell completions, `conflicts`, `resolve --interactive`, `check-update`, and documented exit codes.
+- Pluggable adapters for read-only Apple Photos (`--source apple-photos`), Immich REST API (`push-immich`), and OpenSSH SFTP (`push-sftp`).
+- Authenticated local Axum web server (`archiveferry-server`), shared bilingual EN/ES light/dark React+TypeScript UI (`apps/web`), Tauri v2 desktop application (`apps/desktop`), Web Docker target with `HEALTHCHECK`, and complete 29-file documentation set.
 
 ### Fixed
 

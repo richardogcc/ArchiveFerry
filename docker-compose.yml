@@ -1,10 +1,42 @@
 services:
   archiveferry:
-    build: .
+    build:
+      context: .
+      target: cli
     user: "${AF_UID:-65532}:${AF_GID:-65532}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ${AF_INPUT:?Set AF_INPUT to an existing export directory}
+        target: /imports
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AF_DEST:?Set AF_DEST to an existing destination directory}
+        target: /destination
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${AF_STATE:?Set AF_STATE to an existing local state directory}
+        target: /state
+        bind: {create_host_path: false}
+
+  archiveferry-web:
+    profiles: ["web"]
+    build:
+      context: .
+      target: web
+    user: "${AF_UID:-65532}:${AF_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${AF_WEB_PORT:-8787}:8787"
+    environment:
+      ARCHIVEFERRY_WEB_TOKEN: ${ARCHIVEFERRY_WEB_TOKEN:?Set ARCHIVEFERRY_WEB_TOKEN (>=16 chars)}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
     volumes:
       - type: bind
         source: ${AF_INPUT:?Set AF_INPUT to an existing export directory}

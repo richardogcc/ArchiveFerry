@@ -63,8 +63,14 @@ Workspace crates (Rust 2024 edition, pinned toolchain `1.96.0` in `rust-toolchai
   - Exports logical media and album records with `catalog_with_options(job, out, skip_verify)` and records manual resolutions via `resolve`.
 - `crates/archiveferry-core/src/schema.sql`
   - SQLite schema v2 (`job`, `parts`, `entries`, `partial_copies`, `events`); schema v3 adds `restorations` after an integrity-checked `VACUUM INTO` backup. Reader accepts schemas `1..=3`.
+- `crates/archiveferry-server/src/main.rs`
+  - Authenticated local Axum web server (`127.0.0.1:8787` default) enforcing constant-time bearer token (`ARCHIVEFERRY_WEB_TOKEN` or ephemeral CSPRNG startup token), CSRF header (`X-Requested-With: ArchiveFerry`), `--allow-root` path confinement, `/health`, and background cooperative cancellation over `archiveferry-core`.
+- `apps/web/`
+  - Shared React 19 + TypeScript + Vite bilingual (`en`/`es`), light/dark frontend (`src/App.tsx`, `src/api.ts`, `src/i18n.ts`, `src/styles.css`) implementing the 8-step wizard, live dashboard, conflict resolver, report/audit/dedup/albums/restore controls, and doctor diagnostics. Automatically routes to Tauri IPC (`window.__TAURI_INTERNALS__`) in desktop mode or Axum REST API in web mode.
+- `apps/desktop/src-tauri/`
+  - Tauri v2 desktop application (excluded from root headless workspace so CLI/Docker builds stay WebKit-free) invoking `archiveferry-core` directly via `#[tauri::command]` handlers and embedding `apps/web/dist`.
 - `crates/archiveferry-cli/src/main.rs`
-  - Clap CLI exposing `plan`/`scan` (`--consolidate-exact`, `--template`), `migrate`/`resume` (`--profile`), `verify`, `status`, `report` (`--format`, `--redact`), `catalog` (`--skip-verify`), `resolve`, `restore-date`, `export-xmp`, `audit`, and `doctor`.
+  - Clap CLI exposing `plan`/`scan` (`--consolidate-exact`, `--template`, `--source`, `--quarantine-errors`, `--previous-job`), `migrate`/`resume` (`--profile`, `--continue-on-error`, `--max-bandwidth-mbps`, `--progress`), `verify` (`--workers`), `status`, `report` (`--format`, `--redact`), `catalog` (`--skip-verify`), `conflicts`, `resolve` (`--interactive`), `restore-date`, `restore-batch`, `export-xmp`, `export-albums`, `inspect`, `dedup`, `diff`, `push-immich`, `push-sftp`, `audit`, `completions`, `check-update`, and `doctor`, with `--config` TOML defaults and exit codes `0/1/2/3/4/130`.
 
 ## 2. Non-Negotiable Invariants
 

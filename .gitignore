@@ -14,3 +14,6 @@
 *.tar.gz
 __pycache__/
 *.pyc
+node_modules/
+apps/web/dist/
+apps/desktop/src-tauri/target/
