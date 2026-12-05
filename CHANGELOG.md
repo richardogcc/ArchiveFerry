@@ -4,4 +4,6 @@
 
 ### Added
 
-- Initial preservation design and upstream research.
+- Local Rust CLI for persistent planning, copying, recovery, independent verification and reporting.
+- Direct directory, ZIP and TGZ readers, exact sidecar association across parts, provenance-preserving output and local Docker builds.
+- Initial preservation design, bilingual getting-started instructions and upstream research.

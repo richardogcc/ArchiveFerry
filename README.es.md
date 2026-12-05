@@ -1,0 +1,51 @@
+<img src="docs/brand/mark.svg" width="62" alt="ArchiveFerry">
+
+# ArchiveFerry
+
+**Migrate everything. Lose nothing. Verify everything.**
+[English](README.md) · [Guía de Google Photos a UGREEN](docs/guides/ugreen-nas.md)
+
+ArchiveFerry copia una exportación de Google Takeout a un directorio local o montado. La CLI experimental conserva las fotos, vídeos, JSON originales y archivos auxiliares. Registra cada entrada, incluso los nombres repetidos en un ZIP. Un trabajo privado de SQLite permite consultar la correspondencia entre origen, destino y SHA-256.
+
+## Primera migración en macOS
+
+1. Instala Git, las herramientas de línea de comandos de Xcode y Rust mediante rustup. Compila la CLI con las dependencias fijadas.
+
+   ```sh
+   git clone https://github.com/richardogcc/ArchiveFerry.git
+   cd ArchiveFerry
+   cargo install --locked --path crates/archiveferry-cli
+   archiveferry doctor
+   ```
+
+2. Descarga todas las partes de **una exportación de una sola cuenta**. En este ejemplo los ZIP están en `~/Downloads/photos-export/`. Crea el directorio de destino y la carpeta local donde guardarás el trabajo.
+
+   ```sh
+   mkdir -p "$HOME/Pictures/Ferry" "$HOME/ArchiveFerry-jobs"
+   job="$HOME/ArchiveFerry-jobs/primero"
+   dest="$HOME/Pictures/Ferry"
+   archiveferry plan --job "$job" --destination "$dest" --account familia "$HOME"/Downloads/photos-export/*.zip
+   archiveferry report --job "$job"
+   ```
+
+   Puedes pasar las rutas de archivos TGZ o un directorio ya descomprimido. Indica los archivos comprimidos individualmente. Al seleccionar un directorio, sus archivos se copian tal cual. El plan lee y calcula los hashes de toda la exportación. Solo crea el directorio de trabajo local.
+
+3. Revisa los conteos, asociaciones y rutas. Comprueba que hay espacio para todos los bytes previstos. Ejecuta y verifica.
+
+   ```sh
+   archiveferry migrate --job "$job"
+   archiveferry verify --job "$job"
+   archiveferry status --job "$job"
+   archiveferry report --job "$job" --format sha256 > "$job/SHA256SUMS"
+   (cd "$dest" && shasum -a 256 -c "$job/SHA256SUMS")
+   ```
+
+4. Si hay una interrupción, restablece los archivos y el montaje originales y ejecuta `archiveferry resume --job "$job"`. Los archivos ya publicados se releen. Un conflicto conserva el archivo existente y devuelve un código de error. Una interrupción abrupta puede dejar un archivo parcial oculto. Conserva el trabajo, la exportación original y una segunda copia verificada por separado.
+
+## Interpretar los resultados
+
+`Library` agrupa fotos y vídeos reconocidos por extensión. El año y el mes UTC proceden de una fecha de captura en un JSON inequívoco con nombre, directorio y título coincidentes. `Unknown-Date` agrupa fechas desconocidas. `Evidence` conserva JSON y auxiliares. El informe JSON Lines relaciona origen, ruta interna, ordinal, salida, hashes, decisión de asociación y estado. Los directorios vacíos quedan inventariados.
+
+La copia conserva el contenido binario. Quedan pendientes la escritura de metadatos embebidos, reproducción validada de Live/Motion Photos, álbumes nativos, deduplicación entre exportaciones e interfaces web y de escritorio. Los permisos, atributos extendidos y fechas del sistema de archivos quedan fuera del formato de copia. Los informes pueden contener rutas privadas.
+
+Para desinstalar usa `cargo uninstall archiveferry`. Conserva los trabajos para futuras verificaciones. Consulta el [estado de las pruebas](docs/development/STATUS.md), las [limitaciones y recuperación](docs/guides/verification.md), el [análisis de alternativas](docs/research/competitive-analysis.md) y la [licencia Apache-2.0](LICENSE).

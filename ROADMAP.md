@@ -10,3 +10,5 @@
 | 5. Interfaces | Bilingual, accessible web and desktop workflows over the same engine, with authorization and confined filesystem access. |
 | 6. Adapters | Validate Immich API permissions, quotas, resume and album membership. Investigate additional sources. |
 | 7. Distribution | Verify dependency obligations, packages, SBOM, checksums, benchmark methodology, local release and supported targets. |
+
+The first working CLI covers phase 1 for the tested local inputs. Byte-preserving transfer, conservative cross-part sidecar association and file-level resume are operational. The first container smoke tests cover both Linux architectures. See the development checkpoint for measured coverage.

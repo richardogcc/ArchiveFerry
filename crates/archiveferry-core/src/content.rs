@@ -1,0 +1,46 @@
+use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+
+pub struct Content {
+    pub sha: String,
+    pub blake: String,
+    pub json: Vec<u8>,
+}
+
+pub fn stream(
+    input: &mut dyn Read,
+    size: u64,
+    out: &mut dyn Write,
+    capture: bool,
+) -> Result<Content> {
+    let mut sha = Sha256::new();
+    let mut blake = blake3::Hasher::new();
+    let mut json = Vec::new();
+    let mut copied = 0;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        ensure!(copied <= size, "member exceeds declared size");
+        let chunk = &buf[..n];
+        sha.update(chunk);
+        blake.update(chunk);
+        out.write_all(chunk)?;
+        if capture && size <= 1024 * 1024 {
+            json.extend_from_slice(chunk);
+        }
+    }
+    ensure!(
+        copied == size,
+        "incomplete entry ({copied} of {size} bytes)"
+    );
+    Ok(Content {
+        sha: format!("{:x}", sha.finalize()),
+        blake: blake.finalize().to_hex().to_string(),
+        json,
+    })
+}

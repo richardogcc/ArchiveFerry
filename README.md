@@ -1,5 +1,60 @@
+<img src="docs/brand/mark.svg" width="62" alt="ArchiveFerry">
+
 # ArchiveFerry
 
-Migrate everything. Lose nothing. Verify everything.
+**Migrate everything. Lose nothing. Verify everything.**
+[Castellano](README.es.md) · [Takeout to UGREEN](docs/guides/ugreen-nas.md) · [Roadmap](ROADMAP.md)
 
-A local-first media migration engine in development. [Research](docs/research/competitive-analysis.md) · [Roadmap](ROADMAP.md) · [Development status](docs/development/STATUS.md).
+ArchiveFerry copies the files you received from Google Takeout to a local or mounted directory. This experimental Rust CLI keeps media, original JSON and auxiliary files. It records each input, even when two entries have identical names or bytes. A private SQLite job connects each source path to its final path and SHA-256. No account login is required.
+
+## First migration on macOS
+
+1. Install Git, the Xcode command line tools and Rust via rustup. Clone and build the pinned sources. Cargo needs network access for the initial build.
+
+   ```sh
+   git clone https://github.com/richardogcc/ArchiveFerry.git
+   cd ArchiveFerry
+   cargo install --locked --path crates/archiveferry-cli
+   archiveferry doctor
+   ```
+
+2. Download **every part of one export from one account**. Create a dedicated destination and a private state parent on the computer. These example paths assume the ZIPs are in `~/Downloads/photos-export/`.
+
+   ```sh
+   mkdir -p "$HOME/Pictures/Ferry" "$HOME/ArchiveFerry-jobs"
+   job="$HOME/ArchiveFerry-jobs/first"
+   dest="$HOME/Pictures/Ferry"
+   archiveferry plan --job "$job" --destination "$dest" --account family "$HOME"/Downloads/photos-export/*.zip
+   archiveferry report --job "$job"
+   ```
+
+   Use explicit TGZ paths or an unpacked directory in place of the ZIP arguments. Pass archive files individually. A directory input copies its contents as ordinary files, including any archives inside it. Planning reads and hashes the entire export. It writes only the new local job.
+
+3. Review the counts and output paths. Use a destination with room for all planned file bytes. Run the approved plan, then verify. Exit code 0 indicates command success. A changed input, inaccessible destination or differing preexisting file stops migration.
+
+   ```sh
+   archiveferry migrate --job "$job"
+   archiveferry verify --job "$job"
+   archiveferry status --job "$job"
+   archiveferry report --job "$job" --format sha256 > "$job/SHA256SUMS"
+   (cd "$dest" && shasum -a 256 -c "$job/SHA256SUMS")
+   ```
+
+4. If interrupted, restore the original inputs and mount, then run `archiveferry resume --job "$job"`. Existing outputs are reread, and equal files keep their timestamps. A hard interruption may leave an unreferenced hidden partial file. Keep the export, job directory and a separate verified backup. Review actual media playback and metadata before making retention decisions.
+
+## What the outputs mean
+
+| Output | Contents |
+|---|---|
+| `Library/YYYY/MM` | Media recognized by extension with a unique, same-directory Takeout sidecar and matching JSON title. The month is in UTC. |
+| `Library/Unknown-Date` | Other recognized media. Download time is never substituted. |
+| `Evidence/` | Original JSON, unknown files, hidden files and auxiliary bytes. |
+| Private job and JSON Lines report | Source account, part, path, ordinal, original names, content hashes, sidecar match, status, errors and output mapping. Directory entries are recorded as structural records. |
+
+Stored and Deflate ZIP, regular TGZ members and unpacked directories work in the tested file workflow. Ambiguous JSON is preserved for review. Original embedded metadata and embedded Motion Photo bytes pass through unchanged. Semantic playback, native albums, ExifTool restoration, automatic consolidation, cross-export incremental matching, web and desktop are separate roadmap gates. Filesystem ACLs, extended attributes and filesystem timestamps are outside this byte-copy format. Reports may contain private paths.
+
+## Operations
+
+[UGREEN and Docker](docs/guides/ugreen-nas.md) · [Limits and recovery](docs/guides/verification.md) · [Threat model](docs/architecture/security-model.md) · [Development and validation](docs/development/STATUS.md) · [Competitor research](docs/research/competitive-analysis.md) · [Changelog](CHANGELOG.md)
+
+Run `just check`, `just test`, `just build` and `just audit` locally. The end-to-end checks require Python 3, the audit uses cargo-deny and Gitleaks. To remove the locally installed CLI run `cargo uninstall archiveferry`. Keep job data for later verification. Own code is [Apache-2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md).
