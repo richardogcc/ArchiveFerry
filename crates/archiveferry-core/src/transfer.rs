@@ -8,13 +8,14 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Instant,
@@ -63,6 +64,28 @@ impl ExecutionProfile {
             Self::Performance => "performance",
         }
     }
+
+    pub fn preflight_workers(self) -> usize {
+        let cpus = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        match self {
+            Self::Eco => cpus.clamp(1, 2),
+            Self::Balanced => cpus.clamp(1, 4),
+            Self::Performance => cpus.clamp(1, 6),
+        }
+    }
+
+    pub fn copy_workers(self) -> usize {
+        let cpus = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        match self {
+            Self::Eco => 1,
+            Self::Balanced => cpus.clamp(1, 3),
+            Self::Performance => cpus.clamp(1, 6),
+        }
+    }
 }
 
 /// Standard SHA-256 stream integrity verifier implementing `IntegrityVerifier`.
@@ -76,8 +99,8 @@ impl IntegrityVerifier for Sha256IntegrityVerifier {
         out: &mut dyn Write,
         expected_sha256: &str,
     ) -> Result<()> {
-        let digest = content::stream(input, expected_size, out, false)?;
-        ensure!(digest.sha == expected_sha256, "SHA-256 mismatch");
+        let sha = content::stream_sha_only(input, expected_size, out, None, None, None)?;
+        ensure!(sha == expected_sha256, "SHA-256 mismatch");
         Ok(())
     }
 }
@@ -100,8 +123,8 @@ pub(crate) struct Target {
     identity: String,
     _handle: File,
     directory_locked: bool,
-    used_posix_sync: std::cell::Cell<bool>,
-    skipped_dir_sync: std::cell::Cell<bool>,
+    used_posix_sync: AtomicBool,
+    skipped_dir_sync: AtomicBool,
 }
 
 impl DestinationAdapter for Target {
@@ -110,7 +133,7 @@ impl DestinationAdapter for Target {
             id: "local-or-mounted-filesystem",
             supports_atomic_noclobber: true,
             supports_directory_lock: self.directory_locked,
-            supports_full_fsync: !self.used_posix_sync.get(),
+            supports_full_fsync: !self.used_posix_sync.load(Ordering::Relaxed),
             verifies_mount_identity: true,
         }
     }
@@ -156,8 +179,8 @@ impl Target {
             identity,
             _handle: handle,
             directory_locked,
-            used_posix_sync: std::cell::Cell::new(false),
-            skipped_dir_sync: std::cell::Cell::new(false),
+            used_posix_sync: AtomicBool::new(false),
+            skipped_dir_sync: AtomicBool::new(false),
         };
         target.check()?;
         Ok(target)
@@ -212,7 +235,7 @@ impl Target {
         if result.as_ref().is_err_and(crate::exclusive::unsupported) {
             // SMB may reject Darwin F_FULLFSYNC while implementing POSIX fsync.
             rustix::fs::fsync(file)?;
-            self.used_posix_sync.set(true);
+            self.used_posix_sync.store(true, Ordering::Relaxed);
             return Ok(());
         }
         result
@@ -223,7 +246,7 @@ impl Target {
         match self.sync(&handle) {
             Ok(()) => Ok(()),
             Err(e) if crate::exclusive::dir_sync_unsupported(&e) => {
-                self.skipped_dir_sync.set(true);
+                self.skipped_dir_sync.store(true, Ordering::Relaxed);
                 Ok(())
             }
             Err(e) => Err(e).context("syncing publication directory"),
@@ -231,10 +254,10 @@ impl Target {
     }
 
     pub(crate) fn record_sync(&self, conn: &Connection) -> Result<()> {
-        if self.used_posix_sync.get() {
+        if self.used_posix_sync.load(Ordering::Relaxed) {
             conn.execute("INSERT INTO events(operation,detail) SELECT 'sync-capability','destination accepted POSIX fsync; Darwin full sync unsupported' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='sync-capability')",[])?;
         }
-        if self.skipped_dir_sync.get() {
+        if self.skipped_dir_sync.load(Ordering::Relaxed) {
             conn.execute("INSERT INTO events(operation,detail) SELECT 'dir-sync-capability','destination rejected directory fsync; file sync still enforced' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='dir-sync-capability')",[])?;
         }
         Ok(())
@@ -398,6 +421,88 @@ fn flush_checkpoint(
     Ok(())
 }
 
+struct PlanEntry {
+    id: i64,
+    kind: String,
+    size: u64,
+    sha: String,
+    output: Option<String>,
+    state: String,
+}
+
+enum FastPublishOutcome {
+    Published(PathBuf),
+    NeedsSequential,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_fast_noclobber(
+    target: &Target,
+    relative: &str,
+    reader: &mut dyn io::Read,
+    size: u64,
+    sha: &str,
+    sync_dir_immediately: bool,
+    max_bytes_per_sec: Option<u64>,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FastPublishOutcome> {
+    target.check()?;
+    let path = paths::output(&target.root, relative, true)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(FastPublishOutcome::NeedsSequential),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let parent = path.parent().context("missing output directory")?;
+    ensure!(
+        fs2::available_space(parent).context("querying destination free space")? >= size,
+        "insufficient destination space"
+    );
+    let mut temp = tempfile::Builder::new()
+        .prefix(".archiveferry-")
+        .suffix(".partial")
+        .tempfile_in(parent)
+        .context("creating destination staging file")?;
+    ensure!(
+        content::stream_sha_only(reader, size, &mut temp, max_bytes_per_sec, progress, cancel)?
+            == sha,
+        "source changed during copy"
+    );
+    target
+        .sync(temp.as_file())
+        .context("syncing staged payload")?;
+    target.check()?;
+    match temp.persist_noclobber(&path) {
+        Ok(_) => (),
+        Err(e) if crate::exclusive::unsupported(&e.error) => {
+            return Ok(FastPublishOutcome::NeedsSequential);
+        }
+        Err(e) => return Err(e).context("no-clobber publication failed"),
+    }
+    if sync_dir_immediately {
+        target.sync_dir(parent)?;
+    }
+    target.check()?;
+    check_file(&path, size, sha).context("published transfer verification")?;
+    Ok(FastPublishOutcome::Published(parent.to_path_buf()))
+}
+
+enum CopyWorkerOutcome {
+    Verified {
+        id: i64,
+        parent_dir: Option<PathBuf>,
+        size: u64,
+    },
+    NeedsSequential(usize),
+    Failed {
+        id: i64,
+        name: String,
+        error: String,
+    },
+    Cancelled,
+}
+
 fn replay(
     conn: &mut Connection,
     target: &Target,
@@ -442,46 +547,605 @@ fn replay(
         mapped.collect::<std::result::Result<Vec<_>, _>>()?
     };
 
+    // Pre-load all planned entries into memory once to avoid O(N) SQLite point SELECTs during I/O.
+    let plan_map: HashMap<(i64, String, u64), PlanEntry> = {
+        let mut stmt =
+            conn.prepare("SELECT id,part,path,ordinal,kind,size,sha,output,state FROM entries")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let part_id: i64 = r.get(1)?;
+            let path: String = r.get(2)?;
+            let ordinal = u64::try_from(r.get::<_, i64>(3)?)?;
+            let size = u64::try_from(r.get::<_, i64>(5)?)?;
+            map.insert(
+                (part_id, path, ordinal),
+                PlanEntry {
+                    id: r.get(0)?,
+                    kind: r.get(4)?,
+                    size,
+                    sha: r.get(6)?,
+                    output: r.get(7)?,
+                    state: r.get(8)?,
+                },
+            );
+        }
+        map
+    };
+
     let mut seen: i64 = 0;
     let mut failed_count: usize = 0;
     let mut dirty_dirs: HashSet<PathBuf> = HashSet::new();
     let mut pending_verified: Vec<i64> = Vec::new();
     let batch_size = profile.batch_size();
+    let cancel_ref = opts.cancel.as_deref();
+    let progress_ref = opts.progress.as_deref();
+
+    // Index all random-access parts (directories & ZIPs) once so both preflight and copy can
+    // execute across multiple CPU / I/O worker threads.
+    struct IndexedReplayPart {
+        part_id: i64,
+        indexed: source::IndexedPart,
+    }
+    let mut indexed_parts: Vec<IndexedReplayPart> = Vec::new();
+    let mut sequential_parts: Vec<(i64, String)> = Vec::new();
 
     for (part_id, path) in parts_list {
+        let idx = source::index_random_access_part(Path::new(&path), has_quarantine)
+            .with_context(|| format!("source part {part_id}"))?;
+        if let Some(indexed) = idx {
+            indexed_parts.push(IndexedReplayPart { part_id, indexed });
+        } else {
+            sequential_parts.push((part_id, path));
+        }
+    }
+
+    // Validate metadata of every random-access entry against the plan and build active task list.
+    struct ActiveTask {
+        part_slot: usize,
+        entry_idx: usize,
+        id: i64,
+        size: u64,
+        sha: String,
+        output: Option<String>,
+    }
+
+    let mut active_tasks: Vec<ActiveTask> = Vec::new();
+    for (part_slot, rp) in indexed_parts.iter().enumerate() {
+        for (entry_idx, entry) in rp.indexed.entries.iter().enumerate() {
+            let plan_row = plan_map
+                .get(&(rp.part_id, entry.name.clone(), entry.ordinal))
+                .context("entry missing from plan; create a new job")?;
+            if plan_row.state == "quarantine" {
+                seen += 1;
+                continue;
+            }
+            ensure!(
+                plan_row.size == entry.size && entry.directory == (plan_row.kind == "directory"),
+                "source changed since planning"
+            );
+            seen += 1;
+            if entry.directory {
+                continue;
+            }
+            if resuming
+                && plan_row.state == "verified"
+                && let Some(ref rel) = plan_row.output
+                && destination_matches_fast(&target.root, rel, plan_row.size)
+            {
+                processed_files += 1;
+                if let Some(p) = progress_ref {
+                    p.inc_files(1);
+                    p.inc_bytes(plan_row.size);
+                }
+                continue;
+            }
+            active_tasks.push(ActiveTask {
+                part_slot,
+                entry_idx,
+                id: plan_row.id,
+                size: plan_row.size,
+                sha: plan_row.sha.clone(),
+                output: plan_row.output.clone(),
+            });
+        }
+    }
+
+    // Execute random-access tasks: parallel preflight OR parallel copy + verify.
+    if !active_tasks.is_empty() {
+        if !copy {
+            let workers = if active_tasks.len() < 4 {
+                1
+            } else {
+                profile.preflight_workers().min(active_tasks.len())
+            };
+            if let Some(p) = progress_ref {
+                p.log(format!(
+                    "Verifying {} source file(s) with {workers} worker(s)...",
+                    active_tasks.len()
+                ));
+            }
+            let next_idx = AtomicUsize::new(0);
+            let abort_flag = AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let indexed_ref = &indexed_parts;
+            let tasks_ref = &active_tasks;
+
+            thread::scope(|s| {
+                for _ in 0..workers {
+                    let next_r = &next_idx;
+                    let abort_r = &abort_flag;
+                    let err_r = &first_err;
+                    s.spawn(move || {
+                        let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                            (0..indexed_ref.len()).map(|_| None).collect();
+                        loop {
+                            if abort_r.load(Ordering::Relaxed)
+                                || cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                            {
+                                break;
+                            }
+                            let idx = next_r.fetch_add(1, Ordering::Relaxed);
+                            if idx >= tasks_ref.len() {
+                                break;
+                            }
+                            let task = &tasks_ref[idx];
+                            let rp = &indexed_ref[task.part_slot];
+                            let entry = &rp.indexed.entries[task.entry_idx];
+                            if let Some(p) = progress_ref {
+                                p.set_current(&entry.name);
+                            }
+                            if handles[task.part_slot].is_none() {
+                                match source::WorkerSourceHandle::open(&rp.indexed.kind) {
+                                    Ok(h) => handles[task.part_slot] = Some(h),
+                                    Err(err) => {
+                                        abort_r.store(true, Ordering::Relaxed);
+                                        if let Ok(mut g) = err_r.lock()
+                                            && g.is_none()
+                                        {
+                                            *g = Some(format!(
+                                                "source part {}: {err:#}",
+                                                rp.part_id
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            let handle = handles[task.part_slot].as_ref().unwrap();
+                            let effective_cancel = cancel_ref.unwrap_or(abort_r);
+                            let res = handle.read_entry(entry, |reader| {
+                                let sha = content::stream_sha_only(
+                                    reader,
+                                    task.size,
+                                    &mut io::sink(),
+                                    None,
+                                    progress_ref,
+                                    Some(effective_cancel),
+                                )?;
+                                ensure!(
+                                    sha == task.sha,
+                                    "source digest changed; create a fresh plan"
+                                );
+                                Ok(())
+                            });
+                            match res {
+                                Ok(()) => {
+                                    if let Some(p) = progress_ref {
+                                        let n = p.inc_files(1);
+                                        if n.is_multiple_of(500) {
+                                            p.log(format!(
+                                                "Preflight verified {n}/{} files",
+                                                tasks_ref.len()
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    abort_r.store(true, Ordering::Relaxed);
+                                    if let Ok(mut g) = err_r.lock()
+                                        && g.is_none()
+                                    {
+                                        *g = Some(format!(
+                                            "source part {}: entry {:?}: {err:#}",
+                                            rp.part_id, entry.name
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                bail!("migration cancelled by user");
+            }
+            if let Some(msg) = first_err.into_inner().unwrap() {
+                bail!("{msg}");
+            }
+        } else {
+            // Partition copy tasks: unique outputs can copy+verify in parallel; shared outputs
+            // (from `--consolidate-exact`) or entries needing `exclusive::publish` run sequentially.
+            let mut output_counts: HashMap<&str, usize> = HashMap::new();
+            for task in &active_tasks {
+                if let Some(ref rel) = task.output {
+                    *output_counts.entry(rel.as_str()).or_insert(0) += 1;
+                }
+            }
+
+            let mut parallel_indices: Vec<usize> = Vec::new();
+            let mut sequential_indices: Vec<usize> = Vec::new();
+            let allow_parallel = profile.copy_workers() > 1 && max_bps.is_none();
+
+            for (idx, task) in active_tasks.iter().enumerate() {
+                let Some(ref rel) = task.output else {
+                    sequential_indices.push(idx);
+                    continue;
+                };
+                let unique = output_counts.get(rel.as_str()).copied().unwrap_or(0) == 1;
+                if allow_parallel && unique {
+                    parallel_indices.push(idx);
+                } else {
+                    sequential_indices.push(idx);
+                }
+            }
+
+            let workers = if parallel_indices.len() < 4 {
+                1
+            } else {
+                profile.copy_workers().min(parallel_indices.len())
+            };
+
+            if workers > 1 {
+                if let Some(p) = progress_ref {
+                    p.log(format!(
+                        "Copying & verifying {} file(s) with {workers} parallel worker(s)...",
+                        parallel_indices.len()
+                    ));
+                }
+                let next_pos = AtomicUsize::new(0);
+                let abort_flag = AtomicBool::new(false);
+                let (tx_chan, rx_chan) = mpsc::sync_channel::<CopyWorkerOutcome>(256);
+                let indexed_ref = &indexed_parts;
+                let tasks_ref = &active_tasks;
+                let par_ref = &parallel_indices;
+                let per_file_sync = profile.per_file_dir_sync();
+                let mut fatal_err: Option<anyhow::Error> = None;
+
+                thread::scope(|s| {
+                    for _ in 0..workers {
+                        let tx_w = tx_chan.clone();
+                        let next_r = &next_pos;
+                        let abort_r = &abort_flag;
+                        s.spawn(move || {
+                            let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                                (0..indexed_ref.len()).map(|_| None).collect();
+                            loop {
+                                if abort_r.load(Ordering::Relaxed)
+                                    || cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                                {
+                                    let _ = tx_w.send(CopyWorkerOutcome::Cancelled);
+                                    break;
+                                }
+                                let pos = next_r.fetch_add(1, Ordering::Relaxed);
+                                if pos >= par_ref.len() {
+                                    break;
+                                }
+                                let task_idx = par_ref[pos];
+                                let task = &tasks_ref[task_idx];
+                                let rp = &indexed_ref[task.part_slot];
+                                let entry = &rp.indexed.entries[task.entry_idx];
+                                let relative = task.output.as_deref().unwrap();
+                                if let Some(p) = progress_ref {
+                                    p.set_current(&entry.name);
+                                }
+                                if handles[task.part_slot].is_none() {
+                                    match source::WorkerSourceHandle::open(&rp.indexed.kind) {
+                                        Ok(h) => handles[task.part_slot] = Some(h),
+                                        Err(err) => {
+                                            let _ = tx_w.send(CopyWorkerOutcome::Failed {
+                                                id: task.id,
+                                                name: entry.name.clone(),
+                                                error: format!("{err:#}"),
+                                            });
+                                            if !continue_on_error {
+                                                abort_r.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let handle = handles[task.part_slot].as_ref().unwrap();
+                                let effective_cancel = cancel_ref.unwrap_or(abort_r);
+                                let outcome = handle.read_entry(entry, |reader| {
+                                    publish_fast_noclobber(
+                                        target,
+                                        relative,
+                                        reader,
+                                        task.size,
+                                        &task.sha,
+                                        per_file_sync,
+                                        None,
+                                        progress_ref,
+                                        Some(effective_cancel),
+                                    )
+                                });
+                                let msg = match outcome {
+                                    Ok(FastPublishOutcome::Published(parent_dir)) => {
+                                        CopyWorkerOutcome::Verified {
+                                            id: task.id,
+                                            parent_dir: (!per_file_sync).then_some(parent_dir),
+                                            size: task.size,
+                                        }
+                                    }
+                                    Ok(FastPublishOutcome::NeedsSequential) => {
+                                        CopyWorkerOutcome::NeedsSequential(task_idx)
+                                    }
+                                    Err(err) => {
+                                        if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                            CopyWorkerOutcome::Cancelled
+                                        } else {
+                                            if !continue_on_error {
+                                                abort_r.store(true, Ordering::Relaxed);
+                                            }
+                                            CopyWorkerOutcome::Failed {
+                                                id: task.id,
+                                                name: entry.name.clone(),
+                                                error: format!("{err:#}"),
+                                            }
+                                        }
+                                    }
+                                };
+                                let is_stop = matches!(msg, CopyWorkerOutcome::Cancelled)
+                                    || (!continue_on_error
+                                        && matches!(msg, CopyWorkerOutcome::Failed { .. }));
+                                if tx_w.send(msg).is_err() || is_stop {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    drop(tx_chan);
+
+                    for outcome in rx_chan {
+                        match outcome {
+                            CopyWorkerOutcome::Verified {
+                                id,
+                                parent_dir,
+                                size,
+                            } => {
+                                if let Some(dir) = parent_dir {
+                                    dirty_dirs.insert(dir);
+                                }
+                                pending_verified.push(id);
+                                processed_files += 1;
+                                copied_bytes += size;
+                                if let Some(p) = progress_ref {
+                                    let n = p.inc_files(1);
+                                    if n.is_multiple_of(200) {
+                                        p.log(format!(
+                                            "Copied & verified {n}/{total_planned} files"
+                                        ));
+                                    }
+                                }
+                                if pending_verified.len() >= batch_size
+                                    && let Err(e) = flush_checkpoint(
+                                        conn,
+                                        target,
+                                        &mut dirty_dirs,
+                                        &mut pending_verified,
+                                    )
+                                {
+                                    abort_flag.store(true, Ordering::Relaxed);
+                                    fatal_err = Some(e);
+                                    break;
+                                }
+                                if opts.progress_stderr
+                                    && (last_report.elapsed().as_millis() >= 500
+                                        || processed_files == total_planned)
+                                {
+                                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                                    let mb_s = (copied_bytes as f64 / 1_000_000.0) / secs;
+                                    eprintln!(
+                                        "[archiveferry] migrated {processed_files}/{total_planned} files ({mb_s:.2} MB/s)"
+                                    );
+                                    last_report = Instant::now();
+                                }
+                            }
+                            CopyWorkerOutcome::NeedsSequential(task_idx) => {
+                                sequential_indices.push(task_idx);
+                            }
+                            CopyWorkerOutcome::Failed { id, name, error } => {
+                                let _ = flush_checkpoint(
+                                    conn,
+                                    target,
+                                    &mut dirty_dirs,
+                                    &mut pending_verified,
+                                );
+                                let _ = conn.execute(
+                                    "UPDATE entries SET state='failed',error=? WHERE id=?",
+                                    params![error, id],
+                                );
+                                failed_count += 1;
+                                if let Some(p) = progress_ref {
+                                    p.log(format!("Error on {name}: {error}"));
+                                }
+                                if !continue_on_error {
+                                    abort_flag.store(true, Ordering::Relaxed);
+                                    fatal_err = Some(anyhow::anyhow!("{error}"));
+                                    break;
+                                }
+                            }
+                            CopyWorkerOutcome::Cancelled => {
+                                abort_flag.store(true, Ordering::Relaxed);
+                                if fatal_err.is_none()
+                                    && cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                                {
+                                    fatal_err =
+                                        Some(anyhow::anyhow!("migration cancelled by user"));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                if let Some(err) = fatal_err {
+                    let _ = flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
+                    return Err(err);
+                }
+            } else {
+                sequential_indices.extend(parallel_indices);
+            }
+
+            // Flush any parallel batch before running sequential / fallback / consolidated tail.
+            flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified)?;
+
+            if !sequential_indices.is_empty() {
+                let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                    (0..indexed_parts.len()).map(|_| None).collect();
+                for task_idx in sequential_indices {
+                    if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        let _ =
+                            flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
+                        bail!("migration cancelled by user");
+                    }
+                    let task = &active_tasks[task_idx];
+                    let rp = &indexed_parts[task.part_slot];
+                    let entry = &rp.indexed.entries[task.entry_idx];
+                    if let Some(p) = progress_ref {
+                        p.set_current(&entry.name);
+                    }
+                    if handles[task.part_slot].is_none() {
+                        handles[task.part_slot] =
+                            Some(source::WorkerSourceHandle::open(&rp.indexed.kind)?);
+                    }
+                    let handle = handles[task.part_slot].as_ref().unwrap();
+                    let step_res = handle.read_entry(entry, |reader| {
+                        if let Some(ref relative) = task.output {
+                            let pub_result = publish_internal(
+                                conn,
+                                target,
+                                relative,
+                                reader,
+                                task.size,
+                                &task.sha,
+                                profile.per_file_dir_sync(),
+                                max_bps,
+                                progress_ref,
+                                cancel_ref,
+                            );
+                            match pub_result {
+                                Ok(Some(parent_dir)) => {
+                                    dirty_dirs.insert(parent_dir);
+                                    pending_verified.push(task.id);
+                                    processed_files += 1;
+                                    copied_bytes += task.size;
+                                    if let Some(p) = progress_ref {
+                                        let n = p.inc_files(1);
+                                        if n.is_multiple_of(200) {
+                                            p.log(format!(
+                                                "Copied & verified {n}/{total_planned} files"
+                                            ));
+                                        }
+                                    }
+                                    if pending_verified.len() >= batch_size {
+                                        flush_checkpoint(
+                                            conn,
+                                            target,
+                                            &mut dirty_dirs,
+                                            &mut pending_verified,
+                                        )?;
+                                    }
+                                }
+                                Ok(None) => {
+                                    pending_verified.push(task.id);
+                                    processed_files += 1;
+                                    if let Some(p) = progress_ref {
+                                        p.inc_files(1);
+                                        p.inc_bytes(task.size);
+                                    }
+                                    if pending_verified.len() >= batch_size {
+                                        flush_checkpoint(
+                                            conn,
+                                            target,
+                                            &mut dirty_dirs,
+                                            &mut pending_verified,
+                                        )?;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = flush_checkpoint(
+                                        conn,
+                                        target,
+                                        &mut dirty_dirs,
+                                        &mut pending_verified,
+                                    );
+                                    conn.execute(
+                                        "UPDATE entries SET state='failed',error=? WHERE id=?",
+                                        params![format!("{err:#}"), task.id],
+                                    )?;
+                                    failed_count += 1;
+                                    if let Some(p) = progress_ref {
+                                        p.log(format!("Error on {}: {err:#}", entry.name));
+                                    }
+                                    if continue_on_error {
+                                        return Ok(());
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            ensure!(
+                                content::stream_sha_only(
+                                    reader,
+                                    task.size,
+                                    &mut io::sink(),
+                                    None,
+                                    progress_ref,
+                                    cancel_ref,
+                                )? == task.sha,
+                                "source digest changed; create a fresh plan"
+                            );
+                            if let Some(p) = progress_ref {
+                                p.inc_files(1);
+                            }
+                        }
+                        Ok(())
+                    });
+                    if let Err(err) = step_res {
+                        let _ =
+                            flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
+                        return Err(err).with_context(|| format!("source part {}", rp.part_id));
+                    }
+                }
+            }
+        }
+    }
+
+    // Sequential streaming path for `.tgz` / `.tar.gz` parts.
+    for (part_id, path) in sequential_parts {
         let mut on_q = |_name: &str, _ord: u64, _reason: &str| -> Result<()> { Ok(()) };
         let mut visitor = |e: source::Entry<'_>,
                            open: &mut source::ReaderOpener<'_>|
          -> Result<()> {
-            if opts
-                .cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
+            if cancel_ref.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 let _ = flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified);
                 bail!("migration cancelled by user");
             }
-            let (id, kind, size, sha, output, state): (
-                i64,
-                String,
-                i64,
-                String,
-                Option<String>,
-                String,
-            ) = conn
-                .query_row(
-                    "SELECT id,kind,size,sha,output,state FROM entries WHERE part=? AND path=? AND ordinal=?",
-                    params![part_id, e.name, i64::try_from(e.ordinal)?],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                )
+            let plan_row = plan_map
+                .get(&(part_id, e.name.to_owned(), e.ordinal))
                 .context("entry missing from plan; create a new job")?;
-            if state == "quarantine" {
+            if plan_row.state == "quarantine" {
                 seen += 1;
                 return Ok(());
             }
-            let expected_size = u64::try_from(size)?;
+            let expected_size = plan_row.size;
             ensure!(
-                expected_size == e.size && e.directory == (kind == "directory"),
+                expected_size == e.size && e.directory == (plan_row.kind == "directory"),
                 "source changed since planning"
             );
             seen += 1;
@@ -491,43 +1155,43 @@ fn replay(
             }
 
             if resuming
-                && state == "verified"
-                && let Some(ref rel) = output
+                && plan_row.state == "verified"
+                && let Some(ref rel) = plan_row.output
                 && destination_matches_fast(&target.root, rel, expected_size)
             {
                 processed_files += 1;
-                if let Some(ref p) = opts.progress {
+                if let Some(p) = progress_ref {
                     p.inc_files(1);
                     p.inc_bytes(expected_size);
                 }
                 return Ok(());
             }
 
-            if let Some(ref p) = opts.progress {
+            if let Some(p) = progress_ref {
                 p.set_current(e.name);
             }
 
             open(&mut |reader| {
-                if copy && let Some(ref relative) = output {
+                if copy && let Some(ref relative) = plan_row.output {
                     let pub_result = publish_internal(
                         conn,
                         target,
                         relative,
                         reader,
                         expected_size,
-                        &sha,
+                        &plan_row.sha,
                         profile.per_file_dir_sync(),
                         max_bps,
-                        opts.progress.as_deref(),
-                        opts.cancel.as_deref(),
+                        progress_ref,
+                        cancel_ref,
                     );
                     match pub_result {
                         Ok(Some(parent_dir)) => {
                             dirty_dirs.insert(parent_dir);
-                            pending_verified.push(id);
+                            pending_verified.push(plan_row.id);
                             processed_files += 1;
                             copied_bytes += expected_size;
-                            if let Some(ref p) = opts.progress {
+                            if let Some(p) = progress_ref {
                                 let n = p.inc_files(1);
                                 if n.is_multiple_of(200) {
                                     p.log(format!("Copied & verified {n}/{total_planned} files"));
@@ -543,9 +1207,9 @@ fn replay(
                             }
                         }
                         Ok(None) => {
-                            pending_verified.push(id);
+                            pending_verified.push(plan_row.id);
                             processed_files += 1;
-                            if let Some(ref p) = opts.progress {
+                            if let Some(p) = progress_ref {
                                 p.inc_files(1);
                                 p.inc_bytes(expected_size);
                             }
@@ -567,10 +1231,10 @@ fn replay(
                             );
                             conn.execute(
                                 "UPDATE entries SET state='failed',error=? WHERE id=?",
-                                params![format!("{err:#}"), id],
+                                params![format!("{err:#}"), plan_row.id],
                             )?;
                             failed_count += 1;
-                            if let Some(ref p) = opts.progress {
+                            if let Some(p) = progress_ref {
                                 p.log(format!("Error on {}: {err:#}", e.name));
                             }
                             if continue_on_error {
@@ -592,19 +1256,17 @@ fn replay(
                     }
                 } else {
                     ensure!(
-                        content::stream_controlled(
+                        content::stream_sha_only(
                             reader,
                             expected_size,
                             &mut io::sink(),
-                            false,
                             None,
-                            opts.progress.as_deref(),
-                            opts.cancel.as_deref(),
-                        )?
-                        .sha == sha,
+                            progress_ref,
+                            cancel_ref,
+                        )? == plan_row.sha,
                         "source digest changed; create a fresh plan"
                     );
-                    if let Some(ref p) = opts.progress {
+                    if let Some(p) = progress_ref {
                         p.inc_files(1);
                     }
                 }
@@ -685,16 +1347,8 @@ fn publish_internal(
             ensure!(meta.is_file(), "existing output is not regular");
             if check_file(&path, size, sha).is_ok() {
                 ensure!(
-                    content::stream_controlled(
-                        reader,
-                        size,
-                        &mut io::sink(),
-                        false,
-                        None,
-                        None,
-                        cancel
-                    )?
-                    .sha == sha,
+                    content::stream_sha_only(reader, size, &mut io::sink(), None, None, cancel)?
+                        == sha,
                     "source changed during replay"
                 );
                 crate::exclusive::finish(conn, relative)?;
@@ -719,24 +1373,16 @@ fn publish_internal(
         .tempfile_in(parent)
         .context("creating destination staging file")?;
     ensure!(
-        content::stream_controlled(
-            reader,
-            size,
-            &mut temp,
-            false,
-            max_bytes_per_sec,
-            progress,
-            cancel
-        )?
-        .sha == sha,
+        content::stream_sha_only(reader, size, &mut temp, max_bytes_per_sec, progress, cancel)?
+            == sha,
         "source changed during copy"
     );
     target
         .sync(temp.as_file())
         .context("syncing staged payload")?;
-    check_file(temp.path(), size, sha).context("staged transfer verification")?;
     target.check()?;
     let exclusive_copy = |staged: &Path, receipt: Option<&str>| {
+        check_file(staged, size, sha).context("staged transfer verification")?;
         crate::exclusive::publish(
             conn,
             target,

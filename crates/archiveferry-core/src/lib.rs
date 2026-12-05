@@ -46,12 +46,15 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
 };
 
 /// Configuration options for creating a persistent migration plan.
@@ -206,7 +209,7 @@ pub fn plan_with_config(
     let _guard = lock(&job)?;
     let mut conn = Connection::open(job.join("inventory.sqlite"))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;",
     )?;
     conn.execute_batch(include_str!("schema.sql"))?;
     conn.execute(
@@ -223,6 +226,111 @@ pub fn plan_with_config(
     Ok(())
 }
 
+struct ScannedRow {
+    part_id: i64,
+    name: String,
+    ordinal: u64,
+    kind: &'static str,
+    size: u64,
+    directory: bool,
+    sha: String,
+    blake: String,
+    target: Option<String>,
+    title: Option<String>,
+    captured: Option<i64>,
+}
+
+enum ScanOutcome {
+    Row(ScannedRow),
+    Quarantine {
+        part_id: i64,
+        path: String,
+        ordinal: u64,
+        reason: String,
+    },
+    Error(String),
+}
+
+fn scan_indexed_entry(
+    part_id: i64,
+    handle: &source::WorkerSourceHandle,
+    entry: &source::IndexedEntry,
+    quarantine_errors: bool,
+    progress_ref: Option<&ProgressTracker>,
+    cancel_flag: &AtomicBool,
+) -> ScanOutcome {
+    let inspector = BuiltinMediaInspector;
+    let metadata_provider = GoogleTakeoutMetadataProvider;
+    if cancel_flag.load(Ordering::Relaxed) {
+        return ScanOutcome::Error("plan cancelled by user".to_owned());
+    }
+    if let Some(p) = progress_ref {
+        p.set_current(&entry.name);
+    }
+    let by_ext = metadata::category(&entry.name);
+    let read_res = handle.read_entry(entry, |reader| {
+        content::stream_controlled(
+            reader,
+            entry.size,
+            &mut io::sink(),
+            by_ext == "json",
+            None,
+            progress_ref,
+            Some(cancel_flag),
+        )
+    });
+    match read_res {
+        Ok(digest) => {
+            let inspection = inspector.classify(&entry.name, &digest.prefix, entry.size);
+            let sidecar = (inspection.category == "json" && !entry.directory)
+                .then(|| metadata_provider.parse_sidecar(&entry.name, &digest.json));
+            let kind = if entry.directory {
+                "directory"
+            } else {
+                sidecar.as_ref().map_or(inspection.category, |s| s.kind)
+            };
+            if let Some(p) = progress_ref {
+                let n = p.inc_files(1);
+                if n.is_multiple_of(500) {
+                    p.log(format!("Indexed {n} entries so far..."));
+                }
+            }
+            ScanOutcome::Row(ScannedRow {
+                part_id,
+                name: entry.name.clone(),
+                ordinal: entry.ordinal,
+                kind,
+                size: entry.size,
+                directory: entry.directory,
+                sha: digest.sha,
+                blake: digest.blake,
+                target: sidecar.as_ref().and_then(|s| s.target.clone()),
+                title: sidecar.as_ref().and_then(|s| s.title.clone()),
+                captured: sidecar.as_ref().and_then(|s| s.captured_epoch_utc),
+            })
+        }
+        Err(err) => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return ScanOutcome::Error("plan cancelled by user".to_owned());
+            }
+            let msg = format!("entry {:?}: {err:#}", entry.name);
+            if quarantine_errors {
+                if let Some(p) = progress_ref {
+                    p.log(format!("Quarantined {}: {msg}", entry.name));
+                }
+                ScanOutcome::Quarantine {
+                    part_id,
+                    path: entry.name.clone(),
+                    ordinal: entry.ordinal,
+                    reason: msg,
+                }
+            } else {
+                ScanOutcome::Error(msg)
+            }
+        }
+    }
+}
+
 fn inventory(
     conn: &mut Connection,
     roots: &[PathBuf],
@@ -236,27 +344,329 @@ fn inventory(
     let reconciler = TakeoutMetadataReconciler;
 
     let tx = conn.transaction()?;
-    if let Some(ref p) = options.progress {
+    let progress_ref = options.progress.as_deref();
+    let cancel_ref = options.cancel.as_deref();
+    if let Some(p) = progress_ref {
         p.set_phase("scanning");
-        p.log(format!("Scanning {} input source(s)...", roots.len()));
+        p.log(format!("Indexing {} input source(s)...", roots.len()));
     }
-    for (part_idx, path) in roots.iter().enumerate() {
-        let part = path.to_str().context("invalid root")?;
-        if let Some(ref p) = options.progress {
-            let label = path.file_name().and_then(|n| n.to_str()).unwrap_or(part);
+
+    // Phase 1: Fast metadata pre-index for random-access parts (directories & ZIPs) so we know
+    // exact file/byte totals from second 0 and can hash across multiple CPU cores in parallel.
+    struct PartPlan {
+        part_id: i64,
+        path: PathBuf,
+        part_str: String,
+        indexed: Option<source::IndexedPart>,
+    }
+
+    let mut part_plans = Vec::with_capacity(roots.len());
+    let mut all_random_access = true;
+    let mut est_files = 0u64;
+    let mut est_bytes = 0u64;
+
+    for path in roots {
+        if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            bail!("plan cancelled by user");
+        }
+        let part_str = path.to_str().context("invalid root")?.to_owned();
+        tx.execute("INSERT INTO parts(path) VALUES(?)", [&part_str])?;
+        let part_id = tx.last_insert_rowid();
+        let indexed = source::index_random_access_part(path, options.quarantine_errors)
+            .with_context(|| format!("scanning {part_str:?}"))?;
+        if let Some(ref idx) = indexed {
+            est_files = est_files.saturating_add(idx.entries.len() as u64);
+            est_bytes = est_bytes.saturating_add(idx.total_bytes);
+        } else {
+            all_random_access = false;
+        }
+        part_plans.push(PartPlan {
+            part_id,
+            path: path.clone(),
+            part_str,
+            indexed,
+        });
+    }
+
+    if let Some(p) = progress_ref
+        && all_random_access
+    {
+        p.set_totals(est_files, est_bytes);
+        p.log(format!(
+            "Found {est_files} entries ({:.1} MB) across {} source(s)",
+            est_bytes as f64 / (1024.0 * 1024.0),
+            part_plans.len()
+        ));
+    }
+
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,target,title,captured,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?;
+    let mut insert_q = tx.prepare_cached(
+        "INSERT OR IGNORE INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,error) VALUES(?,?,?,'quarantine',0,'','',NULL,'quarantine',?)",
+    )?;
+
+    // Record any entries already quarantined during metadata pre-indexing (e.g. symlinks).
+    for pp in &part_plans {
+        if let Some(ref idx) = pp.indexed {
+            for q in &idx.quarantined {
+                if let Some(p) = progress_ref {
+                    p.log(format!("Quarantined {}: {}", q.path, q.reason));
+                }
+                insert_q.execute(params![
+                    pp.part_id,
+                    q.path,
+                    i64::try_from(q.ordinal)?,
+                    q.reason
+                ])?;
+            }
+        }
+    }
+
+    // Build flat deterministic work list across all random-access parts.
+    let mut work_items: Vec<(usize, usize)> = Vec::new();
+    for (p_slot, pp) in part_plans.iter().enumerate() {
+        if let Some(ref idx) = pp.indexed {
+            for e_idx in 0..idx.entries.len() {
+                work_items.push((p_slot, e_idx));
+            }
+        }
+    }
+
+    let max_workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 6);
+    let worker_count = if work_items.len() < 8 {
+        1
+    } else {
+        max_workers.min(work_items.len())
+    };
+
+    if !work_items.is_empty() {
+        if let Some(p) = progress_ref {
             p.log(format!(
-                "Reading source {}/{}: {label}",
-                part_idx + 1,
-                roots.len()
+                "Hashing with {worker_count} parallel worker thread(s)..."
             ));
         }
-        tx.execute("INSERT INTO parts(path) VALUES(?)", [part])?;
-        let part_id = tx.last_insert_rowid();
-        let mut insert = tx.prepare_cached(
-            "INSERT INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,target,title,captured,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        )?;
-        let progress_ref = options.progress.as_deref();
-        let cancel_ref = options.cancel.as_deref();
+
+        let abort_flag = AtomicBool::new(false);
+        let next_seq = AtomicUsize::new(0);
+        let quarantine_errors = options.quarantine_errors;
+        let part_plans_ref = &part_plans;
+        let work_items_ref = &work_items;
+
+        if worker_count == 1 {
+            let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                (0..part_plans.len()).map(|_| None).collect();
+            for &(p_slot, e_idx) in work_items_ref {
+                if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    bail!("plan cancelled by user");
+                }
+                let pp = &part_plans_ref[p_slot];
+                let idx = pp.indexed.as_ref().unwrap();
+                if handles[p_slot].is_none() {
+                    handles[p_slot] = Some(source::WorkerSourceHandle::open(&idx.kind)?);
+                }
+                let handle = handles[p_slot].as_ref().unwrap();
+                let outcome = scan_indexed_entry(
+                    pp.part_id,
+                    handle,
+                    &idx.entries[e_idx],
+                    quarantine_errors,
+                    progress_ref,
+                    cancel_ref.unwrap_or(&abort_flag),
+                );
+                match outcome {
+                    ScanOutcome::Row(row) => {
+                        insert.execute(params![
+                            row.part_id,
+                            row.name,
+                            i64::try_from(row.ordinal)?,
+                            row.kind,
+                            i64::try_from(row.size)?,
+                            row.sha,
+                            row.blake,
+                            Option::<String>::None,
+                            if row.directory {
+                                "inventoried"
+                            } else {
+                                "pending"
+                            },
+                            row.target,
+                            row.title,
+                            row.captured,
+                            Option::<String>::None
+                        ])?;
+                    }
+                    ScanOutcome::Quarantine {
+                        part_id,
+                        path,
+                        ordinal,
+                        reason,
+                    } => {
+                        insert_q.execute(params![
+                            part_id,
+                            path,
+                            i64::try_from(ordinal)?,
+                            reason
+                        ])?;
+                    }
+                    ScanOutcome::Error(msg) => bail!("{msg}"),
+                }
+            }
+        } else {
+            let (tx_chan, rx_chan) = mpsc::sync_channel::<(usize, ScanOutcome)>(512);
+            let mut first_err: Option<String> = None;
+
+            thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let tx_w = tx_chan.clone();
+                    let next_ref = &next_seq;
+                    let abort_ref = &abort_flag;
+                    s.spawn(move || {
+                        let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                            (0..part_plans_ref.len()).map(|_| None).collect();
+                        loop {
+                            if abort_ref.load(Ordering::Relaxed)
+                                || cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                            {
+                                break;
+                            }
+                            let seq = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if seq >= work_items_ref.len() {
+                                break;
+                            }
+                            let (p_slot, e_idx) = work_items_ref[seq];
+                            let pp = &part_plans_ref[p_slot];
+                            let idx = pp.indexed.as_ref().unwrap();
+                            if handles[p_slot].is_none() {
+                                match source::WorkerSourceHandle::open(&idx.kind) {
+                                    Ok(h) => handles[p_slot] = Some(h),
+                                    Err(err) => {
+                                        abort_ref.store(true, Ordering::Relaxed);
+                                        let _ = tx_w.send((
+                                            seq,
+                                            ScanOutcome::Error(format!(
+                                                "scanning {:?}: {err:#}",
+                                                pp.part_str
+                                            )),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            let handle = handles[p_slot].as_ref().unwrap();
+                            let effective_cancel = cancel_ref.unwrap_or(abort_ref);
+                            let outcome = scan_indexed_entry(
+                                pp.part_id,
+                                handle,
+                                &idx.entries[e_idx],
+                                quarantine_errors,
+                                progress_ref,
+                                effective_cancel,
+                            );
+                            if matches!(outcome, ScanOutcome::Error(_)) {
+                                abort_ref.store(true, Ordering::Relaxed);
+                            }
+                            if tx_w.send((seq, outcome)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx_chan);
+
+                // Reorder completed outcomes by `seq` so SQLite `entries.id` order stays
+                // 100% deterministic across runs while workers run concurrently.
+                let mut pending: BTreeMap<usize, ScanOutcome> = BTreeMap::new();
+                let mut next_write = 0usize;
+
+                for (seq, outcome) in rx_chan {
+                    if let ScanOutcome::Error(msg) = outcome {
+                        abort_flag.store(true, Ordering::Relaxed);
+                        if first_err.is_none() {
+                            first_err = Some(msg);
+                        }
+                        break;
+                    }
+                    pending.insert(seq, outcome);
+                    while let Some(ready) = pending.remove(&next_write) {
+                        next_write += 1;
+                        let write_res: Result<()> = (|| {
+                            match ready {
+                                ScanOutcome::Row(row) => {
+                                    insert.execute(params![
+                                        row.part_id,
+                                        row.name,
+                                        i64::try_from(row.ordinal)?,
+                                        row.kind,
+                                        i64::try_from(row.size)?,
+                                        row.sha,
+                                        row.blake,
+                                        Option::<String>::None,
+                                        if row.directory {
+                                            "inventoried"
+                                        } else {
+                                            "pending"
+                                        },
+                                        row.target,
+                                        row.title,
+                                        row.captured,
+                                        Option::<String>::None
+                                    ])?;
+                                }
+                                ScanOutcome::Quarantine {
+                                    part_id,
+                                    path,
+                                    ordinal,
+                                    reason,
+                                } => {
+                                    insert_q.execute(params![
+                                        part_id,
+                                        path,
+                                        i64::try_from(ordinal)?,
+                                        reason
+                                    ])?;
+                                }
+                                ScanOutcome::Error(msg) => bail!("{msg}"),
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = write_res {
+                            abort_flag.store(true, Ordering::Relaxed);
+                            if first_err.is_none() {
+                                first_err = Some(format!("{err:#}"));
+                            }
+                            break;
+                        }
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                }
+            });
+
+            if let Some(msg) = first_err {
+                bail!("{msg}");
+            }
+            if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                bail!("plan cancelled by user");
+            }
+        }
+    }
+
+    // Sequential streaming fallback for `.tgz` / `.tar.gz` parts.
+    for pp in &part_plans {
+        if pp.indexed.is_some() {
+            continue;
+        }
+        let part_id = pp.part_id;
+        let part = pp.part_str.as_str();
+        if let Some(p) = progress_ref {
+            let label = pp.path.file_name().and_then(|n| n.to_str()).unwrap_or(part);
+            p.log(format!("Streaming archive: {label}"));
+        }
         let mut record_entry = |e: source::Entry<'_>, reader: &mut dyn io::Read| -> Result<()> {
             if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 bail!("plan cancelled by user");
@@ -303,7 +713,7 @@ fn inventory(
             ])?;
             if let Some(p) = progress_ref {
                 let n = p.inc_files(1);
-                if n.is_multiple_of(250) {
+                if n.is_multiple_of(500) {
                     p.log(format!("Indexed {n} entries so far..."));
                 }
             }
@@ -311,9 +721,6 @@ fn inventory(
         };
 
         if options.quarantine_errors {
-            let mut insert_q = tx.prepare_cached(
-                "INSERT OR IGNORE INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,error) VALUES(?,?,?,'quarantine',0,'','',NULL,'quarantine',?)",
-            )?;
             let mut on_q = |q_path: &str, ordinal: u64, reason: &str| -> Result<()> {
                 if let Some(p) = progress_ref {
                     p.log(format!("Quarantined {q_path}: {reason}"));
@@ -321,14 +728,17 @@ fn inventory(
                 insert_q.execute(params![part_id, q_path, i64::try_from(ordinal)?, reason])?;
                 Ok(())
             };
-            source::visit_quarantining(path, &mut on_q, &mut record_entry)
+            source::visit_quarantining(&pp.path, &mut on_q, &mut record_entry)
                 .with_context(|| format!("scanning {part:?}"))?;
         } else {
             source_adapter
-                .visit(path, &mut record_entry)
+                .visit(&pp.path, &mut record_entry)
                 .with_context(|| format!("scanning {part:?}"))?;
         }
     }
+
+    drop(insert);
+    drop(insert_q);
 
     if let Some(ref p) = options.progress {
         p.set_phase("reconciling");

@@ -1,7 +1,7 @@
 use crate::contracts::{EntryVisitor, SourceAdapter, SourceCapabilities, SourceEntry};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
-use rawzip::{CompressionMethod, ZipArchive};
+use rawzip::{CompressionMethod, FileReader, ZipArchive, ZipArchiveEntryWayfinder};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
@@ -127,6 +127,351 @@ pub fn expand_archive_directory(dir: &Path) -> Option<Vec<PathBuf>> {
     }
     archives.sort();
     Some(archives)
+}
+
+const STREAM_READER_BUF: usize = 256 * 1024;
+
+#[derive(Clone)]
+pub(crate) enum IndexedSourceKind {
+    Directory,
+    Zip(PathBuf),
+}
+
+pub(crate) enum IndexedEntryLocator {
+    DirectoryFile(PathBuf),
+    Zip {
+        method: CompressionMethod,
+        wayfinder: ZipArchiveEntryWayfinder,
+    },
+}
+
+pub(crate) struct IndexedEntry {
+    pub(crate) name: String,
+    pub(crate) ordinal: u64,
+    pub(crate) size: u64,
+    pub(crate) directory: bool,
+    pub(crate) locator: IndexedEntryLocator,
+}
+
+pub(crate) struct QuarantinedSourceEntry {
+    pub(crate) path: String,
+    pub(crate) ordinal: u64,
+    pub(crate) reason: String,
+}
+
+pub(crate) struct IndexedPart {
+    pub(crate) kind: IndexedSourceKind,
+    pub(crate) entries: Vec<IndexedEntry>,
+    pub(crate) quarantined: Vec<QuarantinedSourceEntry>,
+    pub(crate) total_bytes: u64,
+}
+
+/// Per-worker reader cache so parallel workers open each ZIP file handle once and reuse it
+/// across all entries via lock-free random access (`pread`).
+pub(crate) struct WorkerSourceHandle {
+    zip: Option<ZipArchive<FileReader>>,
+}
+
+impl WorkerSourceHandle {
+    pub(crate) fn open(kind: &IndexedSourceKind) -> Result<Self> {
+        match kind {
+            IndexedSourceKind::Directory => Ok(Self { zip: None }),
+            IndexedSourceKind::Zip(path) => {
+                let file = File::open(path)?;
+                let mut buf = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+                let zip = ZipArchive::from_file(file, &mut buf)?;
+                Ok(Self { zip: Some(zip) })
+            }
+        }
+    }
+
+    pub(crate) fn read_entry<T>(
+        &self,
+        entry: &IndexedEntry,
+        f: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
+        if entry.directory {
+            return f(&mut io::empty());
+        }
+        match &entry.locator {
+            IndexedEntryLocator::DirectoryFile(path) => {
+                let mut file = File::open(path)?;
+                f(&mut file)
+            }
+            IndexedEntryLocator::Zip { method, wayfinder } => {
+                let zip = self
+                    .zip
+                    .as_ref()
+                    .context("missing worker ZIP archive handle")?;
+                let data = zip.get_entry(*wayfinder)?;
+                let buffered = BufReader::with_capacity(STREAM_READER_BUF, data.reader());
+                match *method {
+                    CompressionMethod::STORE => f(&mut data.verifying_reader(buffered)),
+                    CompressionMethod::DEFLATE => {
+                        f(&mut data.verifying_reader(DeflateDecoder::new(buffered)))
+                    }
+                    other => bail!("unsupported ZIP compression {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Fast metadata-only pre-index for random-access sources (directories and `.zip` archives).
+/// Returns `Ok(None)` for sequential streams (`.tgz` / `.tar.gz`), which fall back to streaming.
+pub(crate) fn index_random_access_part(
+    path: &Path,
+    quarantine_errors: bool,
+) -> Result<Option<IndexedPart>> {
+    let mut budget = Budget::default();
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut entries = Vec::new();
+        let mut quarantined = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in WalkDir::new(path)
+            .min_depth(1)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    if quarantine_errors {
+                        let p = err
+                            .path()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "<unreadable>".to_owned());
+                        quarantined.push(QuarantinedSourceEntry {
+                            path: p,
+                            ordinal: budget.entries,
+                            reason: format!("directory read error: {err}"),
+                        });
+                        budget.entries += 1;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            };
+            let relative = entry.path().strip_prefix(path)?;
+            let Some(raw_str) = relative.to_str() else {
+                if quarantine_errors {
+                    quarantined.push(QuarantinedSourceEntry {
+                        path: relative.to_string_lossy().into_owned(),
+                        ordinal: budget.entries,
+                        reason: "non-UTF-8 input path".to_owned(),
+                    });
+                    budget.entries += 1;
+                    continue;
+                }
+                bail!("non-UTF-8 input path");
+            };
+            let raw_name = raw_str.replace(std::path::MAIN_SEPARATOR, "/");
+            let ty = entry.file_type();
+            if !(ty.is_dir() || ty.is_file()) {
+                if quarantine_errors {
+                    quarantined.push(QuarantinedSourceEntry {
+                        path: raw_name,
+                        ordinal: 0,
+                        reason: "unsupported link or special file".to_owned(),
+                    });
+                    continue;
+                }
+                bail!("unsupported link or special file {raw_name:?}");
+            }
+            let size = if ty.is_file() {
+                match entry.metadata() {
+                    Ok(m) => m.len(),
+                    Err(err) => {
+                        if quarantine_errors {
+                            quarantined.push(QuarantinedSourceEntry {
+                                path: raw_name,
+                                ordinal: 0,
+                                reason: format!("metadata error: {err}"),
+                            });
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                0
+            };
+            let raw_item = Entry {
+                name: &raw_name,
+                ordinal: 0,
+                directory: ty.is_dir(),
+                size,
+            };
+            let clean = match budget.check_and_prepare(&raw_item) {
+                Ok(c) => c,
+                Err(err) => {
+                    if quarantine_errors {
+                        quarantined.push(QuarantinedSourceEntry {
+                            path: raw_name,
+                            ordinal: 0,
+                            reason: format!("{err:#}"),
+                        });
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            total_bytes = total_bytes.saturating_add(size);
+            entries.push(IndexedEntry {
+                name: clean,
+                ordinal: 0,
+                size,
+                directory: ty.is_dir(),
+                locator: IndexedEntryLocator::DirectoryFile(entry.path().to_path_buf()),
+            });
+        }
+        return Ok(Some(IndexedPart {
+            kind: IndexedSourceKind::Directory,
+            entries,
+            quarantined,
+            total_bytes,
+        }));
+    }
+
+    ensure!(
+        meta.is_file(),
+        "source must be a regular archive or directory"
+    );
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    if !name.ends_with(".zip") {
+        return Ok(None);
+    }
+
+    let file = File::open(path)?;
+    let mut buf = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let zip = ZipArchive::from_file(file, &mut buf)?;
+    let mut zip_entries = zip.entries(&mut buf);
+    let mut entries =
+        Vec::with_capacity(usize::try_from(zip.entries_hint().min(1_000_000)).unwrap_or(0));
+    let mut quarantined = Vec::new();
+    let mut total_bytes = 0u64;
+
+    while let Some(e) = zip_entries.next_entry()? {
+        let ordinal = budget.entries;
+        let raw = e.file_path();
+        let lossy_name = String::from_utf8_lossy(raw.as_ref()).into_owned();
+        let flags = e.flags();
+        if flags.is_encrypted() || flags.has_strong_encryption() || flags.is_masked() {
+            if quarantine_errors {
+                budget.entries += 1;
+                quarantined.push(QuarantinedSourceEntry {
+                    path: lossy_name,
+                    ordinal,
+                    reason: "encrypted ZIP entry not supported".to_owned(),
+                });
+                continue;
+            }
+            bail!("encrypted ZIP not supported");
+        }
+        let mode = e.mode().value() & 0o170000;
+        if !matches!(mode, 0 | 0o100000 | 0o040000) {
+            if quarantine_errors {
+                budget.entries += 1;
+                quarantined.push(QuarantinedSourceEntry {
+                    path: lossy_name,
+                    ordinal,
+                    reason: "unsupported ZIP link or special entry".to_owned(),
+                });
+                continue;
+            }
+            bail!("unsupported ZIP link or special entry");
+        }
+        let raw_name = match std::str::from_utf8(raw.as_ref()) {
+            Ok(s) => s,
+            Err(err) => {
+                if quarantine_errors {
+                    budget.entries += 1;
+                    quarantined.push(QuarantinedSourceEntry {
+                        path: lossy_name,
+                        ordinal,
+                        reason: format!("non-UTF-8 ZIP path: {err}"),
+                    });
+                    continue;
+                }
+                return Err(err.into());
+            }
+        };
+        let size = e.uncompressed_size_hint();
+        if size
+            > e.compressed_size_hint()
+                .saturating_mul(1024)
+                .saturating_add(1 << 20)
+        {
+            if quarantine_errors {
+                budget.entries += 1;
+                quarantined.push(QuarantinedSourceEntry {
+                    path: raw_name.to_owned(),
+                    ordinal,
+                    reason: "ZIP ratio exceeds limit".to_owned(),
+                });
+                continue;
+            }
+            bail!("ZIP ratio exceeds limit");
+        }
+        let directory = e.is_dir() || mode == 0o040000;
+        let raw_item = Entry {
+            name: raw_name,
+            ordinal,
+            size,
+            directory,
+        };
+        let clean = match budget.check_and_prepare(&raw_item) {
+            Ok(c) => c,
+            Err(err) => {
+                if quarantine_errors {
+                    quarantined.push(QuarantinedSourceEntry {
+                        path: raw_name.to_owned(),
+                        ordinal,
+                        reason: format!("{err:#}"),
+                    });
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let method = e.compression_method();
+        if !matches!(
+            method,
+            CompressionMethod::STORE | CompressionMethod::DEFLATE
+        ) {
+            if quarantine_errors {
+                quarantined.push(QuarantinedSourceEntry {
+                    path: clean,
+                    ordinal,
+                    reason: format!("unsupported ZIP compression {method:?}"),
+                });
+                continue;
+            }
+            bail!("unsupported ZIP compression {method:?}");
+        }
+        total_bytes = total_bytes.saturating_add(size);
+        entries.push(IndexedEntry {
+            name: clean,
+            ordinal,
+            size,
+            directory,
+            locator: IndexedEntryLocator::Zip {
+                method,
+                wayfinder: e.wayfinder(),
+            },
+        });
+    }
+    ensure!(
+        budget.entries == zip.entries_hint(),
+        "incomplete ZIP directory"
+    );
+    Ok(Some(IndexedPart {
+        kind: IndexedSourceKind::Zip(path.to_path_buf()),
+        entries,
+        quarantined,
+        total_bytes,
+    }))
 }
 
 pub fn visit(path: &Path, callback: &mut Visitor<'_>) -> Result<()> {
@@ -363,11 +708,11 @@ fn visit_internal(
             let wayfinder = e.wayfinder();
             let mut open = |f: &mut dyn FnMut(&mut dyn Read) -> Result<()>| -> Result<()> {
                 let data = zip.get_entry(wayfinder)?;
-                let reader = data.reader();
+                let buffered = BufReader::with_capacity(STREAM_READER_BUF, data.reader());
                 match method {
-                    CompressionMethod::STORE => f(&mut data.verifying_reader(reader)),
+                    CompressionMethod::STORE => f(&mut data.verifying_reader(buffered)),
                     CompressionMethod::DEFLATE => {
-                        f(&mut data.verifying_reader(DeflateDecoder::new(reader)))
+                        f(&mut data.verifying_reader(DeflateDecoder::new(buffered)))
                     }
                     other => bail!("unsupported ZIP compression {other:?}"),
                 }
@@ -388,7 +733,11 @@ fn visit_internal(
     } else if name.ends_with(".tgz") || name.ends_with(".tar.gz") {
         // Count expanded TAR bytes including headers, extensions and trailing padding.
         let limit = MAX_PART.min(meta.len().saturating_mul(1024).saturating_add(1 << 20));
-        let mut stream = BufReader::new(MultiGzDecoder::new(BufReader::new(file))).take(limit + 1);
+        let mut stream = BufReader::with_capacity(
+            STREAM_READER_BUF,
+            MultiGzDecoder::new(BufReader::with_capacity(STREAM_READER_BUF, file)),
+        )
+        .take(limit + 1);
         visit_tar(&mut stream, &mut budget, callback)?;
         ensure!(stream.limit() != 0, "TGZ expansion exceeds limit");
     } else {

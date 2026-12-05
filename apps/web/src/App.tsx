@@ -842,9 +842,13 @@ export function App() {
 
                 <LiveProgressPanel
                   progress={liveProgress}
-                  pct={0}
-                  indeterminate={true}
-                  filesLabel={String(liveProgress?.files_done ?? 0)}
+                  pct={pct}
+                  indeterminate={(liveProgress?.bytes_total ?? 0) === 0}
+                  filesLabel={
+                    liveProgress && liveProgress.files_total > 0
+                      ? `${liveProgress.files_done} / ${liveProgress.files_total}`
+                      : String(liveProgress?.files_done ?? 0)
+                  }
                   t={t}
                 />
 
