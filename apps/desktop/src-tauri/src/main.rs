@@ -502,9 +502,38 @@ fn cmd_restore_batch(job: String) -> Result<Value, String> {
     engine::restore_batch(&PathBuf::from(job), &[], false).map_err(err_str)
 }
 
+fn apply_runtime_icon(app: &tauri::App) {
+    use tauri::Manager;
+    if let Some(icon) = app.default_window_icon().cloned()
+        && let Some(window) = app.get_webview_window("main")
+    {
+        let _ = window.set_icon(icon);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{AnyThread, MainThreadMarker};
+        use objc2_app_kit::{NSApplication, NSImage};
+        use objc2_foundation::NSData;
+        let icon_bytes = include_bytes!("../icons/icon.png");
+        if let Some(mtm) = MainThreadMarker::new() {
+            let data = NSData::with_bytes(icon_bytes);
+            if let Some(ns_image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                let ns_app = NSApplication::sharedApplication(mtm);
+                unsafe {
+                    ns_app.setApplicationIconImage(Some(&ns_image));
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(DesktopState::default())
+        .setup(|app| {
+            apply_runtime_icon(app);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             cmd_defaults,
             cmd_pick_files,

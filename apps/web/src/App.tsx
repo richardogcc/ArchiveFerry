@@ -369,27 +369,13 @@ export function App() {
     <div>
       <header className="topbar">
         <div className="brand">
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="36"
-            height="36"
-            viewBox="0 0 72 72"
-            role="img"
-            aria-label="ArchiveFerry"
-          >
-            <rect width="72" height="72" rx="14" fill="#133b42" />
-            <g fill="none" stroke="#f6e8cd" strokeWidth="4" strokeLinejoin="round">
-              <path d="M12 43h48l-9 12H23z" />
-              <path d="M22 40V26h28v14M28 24v-7h16v7" />
-            </g>
-            <path
-              fill="none"
-              stroke="#6bdebd"
-              strokeWidth="4"
-              strokeLinecap="round"
-              d="M15 61q7-4 14 0t14 0t14 0"
-            />
-          </svg>
+          <img
+            src="/mark.svg"
+            width="42"
+            height="42"
+            alt="ArchiveFerry"
+            className="brand-logo"
+          />
           <div>
             <h1>ArchiveFerry</h1>
             <p>{t.tagline}</p>
