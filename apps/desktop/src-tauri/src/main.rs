@@ -475,7 +475,7 @@ async fn cmd_status(state: tauri::State<'_, DesktopState>, job: String) -> Resul
     .map_err(err_str)?
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn cmd_migrate(
     state: tauri::State<'_, DesktopState>,
     job: String,

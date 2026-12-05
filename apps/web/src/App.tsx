@@ -428,14 +428,14 @@ export function App() {
   };
 
   const handleStartMigration = async () => {
-    setStep(4);
     const res = await runAction(() =>
       api.migrate(token, { job, profile, continue_on_error: continueOnError })
     );
     if (res) {
+      setStep(4);
       const st = await api.status(token, job);
       setStatusEnv(st);
-      if (st.active_task?.state === "completed") {
+      if (st.active_task?.operation === "migrate" && st.active_task?.state === "completed") {
         setStep(5);
       }
     }
@@ -1031,11 +1031,15 @@ export function App() {
                 <p className="card-sub">{t.s4Sub}</p>
 
                 <LiveProgressPanel
-                  progress={liveProgress}
-                  pct={pct}
-                  indeterminate={isMigrating && (liveProgress?.bytes_total ?? 0) === 0}
+                  progress={activeTask?.operation === "migrate" ? liveProgress : undefined}
+                  pct={activeTask?.operation === "migrate" ? pct : (counts && counts.planned_files > 0 ? Math.min(100, Math.round((counts.verified_files / counts.planned_files) * 100)) : 0)}
+                  indeterminate={
+                    isMigrating &&
+                    activeTask?.operation === "migrate" &&
+                    (liveProgress?.bytes_total ?? 0) === 0
+                  }
                   filesLabel={
-                    liveProgress && liveProgress.files_total > 0
+                    activeTask?.operation === "migrate" && liveProgress && liveProgress.files_total > 0
                       ? `${liveProgress.files_done} / ${liveProgress.files_total}`
                       : `${counts?.verified_files ?? 0} / ${counts?.planned_files ?? 0}`
                   }
