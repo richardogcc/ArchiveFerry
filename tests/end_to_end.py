@@ -431,6 +431,96 @@ class Migration(unittest.TestCase):
         self.action("verify")
         self.assertIn(xmp_res["xmp_output"], self.action("report", "--format", "sha256"))
 
+    def test_quarantine_isolates_symlinks_and_preserves_valid_files(self):
+        (self.src / "good.jpg").write_bytes(b"\xff\xd8\xffgood")
+        (self.src / "bad-link").symlink_to(self.dest)
+        self.plan("--quarantine-errors", self.src)
+        status = json.loads(self.action("status"))["counts"]
+        self.assertEqual(status["quarantined_entries"], 1)
+        self.assertEqual(status["planned_files"], 1)
+        self.action("migrate")
+        self.action("verify")
+        q_manifests = list((self.dest / "Quarantine").glob("quarantine-*.jsonl"))
+        self.assertEqual(len(q_manifests), 1)
+        self.assertIn("bad-link", q_manifests[0].read_text())
+
+    @unittest.skipUnless(shutil.which("exiftool"), "optional ExifTool integration")
+    def test_restore_batch_persistent_exiftool_and_motion_fallback(self):
+        img = (Path(__file__).parent / "fixtures/red-16x16.jpg").read_bytes()
+        motion = img + b"synthetic-mp4-trailer"
+        (self.src / "normal.jpg").write_bytes(img)
+        (self.src / "normal.jpg.json").write_text(json.dumps({
+            "title": "normal.jpg",
+            "description": "Madrid sunset",
+            "favorited": True,
+            "photoTakenTime": {"timestamp": "946684800"},
+            "geoData": {"latitude": 40.4168, "longitude": -3.7038, "altitude": 667.0},
+        }))
+        (self.src / "motion.jpg").write_bytes(motion)
+        (self.src / "motion.jpg.json").write_text(json.dumps({
+            "title": "motion.jpg",
+            "description": "Pixel motion",
+            "photoTakenTime": {"timestamp": "946684800"},
+        }))
+        self.plan(self.src)
+        self.action("migrate")
+        res = json.loads(self.action("restore-batch"))
+        self.assertEqual(res["restored_embedded"], 1)
+        self.assertEqual(res["exported_xmp_fallback"], 1)
+        self.assertEqual(res["errors"], 0)
+        self.action("verify")
+        # Originals remain untouched
+        rows = self.rows()
+        normal_row = next(r for r in rows if r["path"] == "normal.jpg")
+        motion_row = next(r for r in rows if r["path"] == "motion.jpg")
+        self.assertEqual((self.dest / normal_row["output"]).read_bytes(), img)
+        self.assertEqual((self.dest / motion_row["output"]).read_bytes(), motion)
+
+    def test_albums_inspect_dedup_and_incremental_diff(self):
+        img = (Path(__file__).parent / "fixtures/red-16x16.jpg").read_bytes()
+        album_dir = self.src / "Trip"
+        album_dir.mkdir()
+        (album_dir / "IMG_100.jpg").write_bytes(img)
+        (album_dir / "IMG_100.mov").write_bytes(b"\x00\x00\x00\x14ftypqt  synthetic")
+        (album_dir / "IMG_100-edited.jpg").write_bytes(img[:2] + b"\xff\xfe\x00\x06edit" + img[2:])
+        (album_dir / "metadata.json").write_text(json.dumps({
+            "title": "Trip 2024",
+            "access": "protected",
+            "date": {"timestamp": "946684800"},
+        }))
+        self.plan(self.src)
+        self.action("migrate")
+
+        # 1. Albums export
+        alb = json.loads(self.action("export-albums", "--mode", "manifests"))
+        self.assertEqual(alb["exported_manifests"], 1)
+        self.assertFalse(alb["native_nas_album_created"])
+        self.assertTrue((self.dest / alb["index_manifest"]).is_file())
+
+        # 2. Inspect detects Live Photo pair
+        insp = json.loads(self.action("inspect"))
+        self.assertEqual(insp["live_photo_pairs_detected"], 1)
+
+        # 3. Dedup detects edited variant without deleting anything
+        dd = json.loads(self.action("dedup", "--perceptual"))
+        self.assertFalse(dd["destructive_actions_taken"])
+        self.assertEqual(dd["edited_variant_groups"], 1)
+
+        # 4. Incremental second export reusing previous outputs + diff
+        src2 = self.root / "export2"
+        (src2 / "Moved").mkdir(parents=True)
+        (src2 / "Moved" / "IMG_100.jpg").write_bytes(img)
+        (src2 / "Moved" / "brand_new.jpg").write_bytes(img[:2] + b"\xff\xfe\x00\x05new" + img[2:])
+        job2 = self.root / "job2"
+        run("plan", "--job", job2, "--destination", self.dest, "--previous-job", self.job, src2)
+        diff = json.loads(run("diff", "--previous-job", self.job, "--job", job2))
+        self.assertFalse(diff["auto_deletions_performed"])
+        self.assertEqual(diff["counts"]["moved_or_renamed"], 1)
+        self.assertEqual(diff["counts"]["new"], 1)
+        self.assertGreaterEqual(diff["counts"]["disappeared_from_source"], 2)
+        run("migrate", "--job", job2)
+        run("verify", "--job", job2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

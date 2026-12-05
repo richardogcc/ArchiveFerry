@@ -85,6 +85,29 @@ pub fn exif_segment(bytes: &[u8], derived: bool) -> Result<Option<Range<usize>>>
     }
 }
 
+/// Detect whether a JPEG buffer contains a trailing payload after its EOI (`0xff 0xd9`) marker
+/// (e.g. Android/Pixel Motion Photos with an appended MP4 container).
+/// Returns the byte offset of the trailer if present.
+pub fn trailing_payload_offset(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    // Find the first EOI marker after scanning segments or searching from start.
+    // Motion Photos append an MP4 (`ftyp` box) immediately after EOI.
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0xff && bytes[i + 1] == 0xd9 {
+            let after = i + 2;
+            if after < bytes.len() {
+                return Some(after);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

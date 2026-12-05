@@ -40,8 +40,16 @@ Workspace crates (Rust 2024 edition, pinned toolchain `1.96.0` in `rust-toolchai
   - `jpeg::exif_segment` validates baseline (`SOF0`) and progressive (`SOF2`) JPEGs with JFIF, `ICC_PROFILE`, `Adobe` APP14, and comments while rejecting pre-existing EXIF, XMP, unknown APP markers, and trailing Motion Photo payloads.
   - `restore_date` accepts ExifTool 12.x+, verifies EXIF readback, and proves bit-for-bit that removing the added EXIF segment reproduces the exact original JPEG bytes.
   - `export_xmp` generates XML-escaped normalized XMP sidecars under `Sidecars/` for any verified photo or video (including RAW, HEIC, Motion Photos, and videos) and registers them in `restorations` (schema v3) for `verify` and `sha256` manifests.
+- `crates/archiveferry-core/src/exiftool.rs`
+  - Persistent `ExifToolSession` (`-stay_open True -@ -`, `-config ""`, UTF-8 filenames, 30 s per-command timeout, 512 KiB response cap, clean shutdown on `Drop`).
+- `crates/archiveferry-core/src/albums.rs`
+  - Dedicated `export_albums` (`manifests`, `hardlinks`, `copies`) writing `Albums/*.album.json` and `Albums/index-*.json` with explicit `"native_nas_album_created": false` and indexing warnings.
+- `crates/archiveferry-core/src/dedup.rs`
+  - Non-destructive `analyze_duplicates`: exact binary duplicate groups, metadata-divergent groups, multilingual `-edited`/`-editado` variant detection, and optional bounded 64-bit dHash perceptual similarity via 4×16-bit banded LSH (using bounded `ffmpeg` 9×8 grayscale extraction, review-only).
+- `crates/archiveferry-core/src/incremental.rs`
+  - Cross-job `diff_jobs` (unchanged, moved/renamed, modified, new, source-disappeared without auto-deletion) and `apply_previous_job_reuse` (`plan --previous-job`) to reuse verified destination outputs across incremental exports for the same account.
 - `crates/archiveferry-core/src/inspect.rs`
-  - Implements `BuiltinMediaInspector` (`MediaInspector`), including zero-byte detection and bounded optional `ffprobe` stream inspection.
+  - Implements `BuiltinMediaInspector` (`MediaInspector`), Live Photo photo+video pairing, Motion Photo trailer offset detection, zero-byte detection, and bounded optional `ffprobe` stream inspection (`inspect_job`).
 - `crates/archiveferry-core/src/reporting.rs`
   - Streams `jsonl`, `sha256`, `csv` (RFC 4180 + formula-injection neutralization), `markdown`, and offline self-contained `html` (HTML-escaped), with optional `--redact` privacy anonymization.
   - Adds `zero_byte_media`, `destination_available_bytes`, and `space_sufficient` to `status`.

@@ -470,7 +470,7 @@ pub fn assign_outputs(
                     (SELECT s.captured FROM entries s WHERE s.media_id = e.id LIMIT 1)
              FROM entries e
              JOIN parts p ON p.id = e.part
-             WHERE e.kind <> 'directory'
+             WHERE e.kind NOT IN ('directory', 'quarantine')
              ORDER BY e.id",
         )?;
         let mut rows = stmt.query([])?;

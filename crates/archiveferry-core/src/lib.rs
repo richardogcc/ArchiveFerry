@@ -1,10 +1,18 @@
 //! Persistent local plans for immutable exports.
+pub mod albums;
+pub use albums::{AlbumExportMode, export_albums};
 mod catalog;
-pub mod contracts;
 pub use catalog::{catalog, catalog_with_options, resolve};
 mod content;
+pub mod contracts;
+pub mod dedup;
+pub use dedup::analyze_duplicates;
 mod exclusive;
+pub mod exiftool;
+pub mod incremental;
+pub use incremental::diff_jobs;
 pub mod inspect;
+pub use inspect::inspect_job;
 mod jpeg;
 mod metadata;
 mod paths;
@@ -13,10 +21,10 @@ pub use reconcile::LayoutTemplate;
 mod reporting;
 pub use reporting::{ReportFormat, audit, report, report_with_options, status};
 mod restore;
-pub use restore::{export_xmp, restore_date};
+pub use restore::{export_xmp, restore_batch, restore_date};
 mod source;
 mod transfer;
-pub use transfer::{ExecutionProfile, migrate, migrate_with_profile, verify};
+pub use transfer::{ExecutionProfile, migrate, migrate_with_options, migrate_with_profile, verify};
 
 use crate::{
     contracts::{MediaInspector, MetadataProvider, MetadataReconciler, SourceAdapter},
@@ -32,6 +40,15 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+/// Configuration options for creating a persistent migration plan.
+#[derive(Debug, Clone, Default)]
+pub struct PlanOptions<'a> {
+    pub consolidate_exact: bool,
+    pub template: LayoutTemplate,
+    pub quarantine_errors: bool,
+    pub previous_job: Option<&'a Path>,
+}
 
 pub(crate) fn db(job: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
@@ -59,14 +76,7 @@ pub(crate) fn lock(job: &Path) -> Result<fs::File> {
 }
 
 pub fn plan(job: &Path, destination: &Path, inputs: &[PathBuf], account: &str) -> Result<()> {
-    plan_with_options(
-        job,
-        destination,
-        inputs,
-        account,
-        false,
-        LayoutTemplate::YearMonth,
-    )
+    plan_with_config(job, destination, inputs, account, &PlanOptions::default())
 }
 
 pub fn plan_with_policy(
@@ -76,13 +86,15 @@ pub fn plan_with_policy(
     account: &str,
     consolidate: bool,
 ) -> Result<()> {
-    plan_with_options(
+    plan_with_config(
         job,
         destination,
         inputs,
         account,
-        consolidate,
-        LayoutTemplate::YearMonth,
+        &PlanOptions {
+            consolidate_exact: consolidate,
+            ..PlanOptions::default()
+        },
     )
 }
 
@@ -93,6 +105,26 @@ pub fn plan_with_options(
     account: &str,
     consolidate: bool,
     template: LayoutTemplate,
+) -> Result<()> {
+    plan_with_config(
+        job,
+        destination,
+        inputs,
+        account,
+        &PlanOptions {
+            consolidate_exact: consolidate,
+            template,
+            ..PlanOptions::default()
+        },
+    )
+}
+
+pub fn plan_with_config(
+    job: &Path,
+    destination: &Path,
+    inputs: &[PathBuf],
+    account: &str,
+    options: &PlanOptions<'_>,
 ) -> Result<()> {
     ensure!(
         !inputs.is_empty() && !account.trim().is_empty(),
@@ -143,7 +175,7 @@ pub fn plan_with_options(
         "INSERT INTO job(destination,identity,account,engine) VALUES(?,?,?,?)",
         params![dst.to_str(), identity, account, env!("CARGO_PKG_VERSION")],
     )?;
-    if let Err(e) = inventory(&mut conn, &roots, account, consolidate, template) {
+    if let Err(e) = inventory(&mut conn, &roots, account, &identity, options) {
         conn.execute(
             "INSERT INTO events(operation,detail) VALUES('plan-error',?)",
             [format!("{e:#}")],
@@ -157,8 +189,8 @@ fn inventory(
     conn: &mut Connection,
     roots: &[PathBuf],
     account: &str,
-    consolidate: bool,
-    template: LayoutTemplate,
+    dest_identity: &str,
+    options: &PlanOptions<'_>,
 ) -> Result<()> {
     let source_adapter = LocalSourceAdapter;
     let metadata_provider = GoogleTakeoutMetadataProvider;
@@ -171,45 +203,64 @@ fn inventory(
         tx.execute("INSERT INTO parts(path) VALUES(?)", [part])?;
         let part_id = tx.last_insert_rowid();
         let mut insert = tx.prepare_cached(
-            "INSERT INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,target,title,captured) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,target,title,captured,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?;
-        source_adapter
-            .visit(path, &mut |e, reader| {
-                let by_ext = metadata::category(e.name);
-                let digest = content::stream(reader, e.size, &mut io::sink(), by_ext == "json")?;
-                let inspection = inspector.classify(e.name, &digest.prefix, e.size);
-                let sidecar = (inspection.category == "json" && !e.directory)
-                    .then(|| metadata_provider.parse_sidecar(e.name, &digest.json));
-                let kind = if e.directory {
-                    "directory"
+        let mut record_entry = |e: source::Entry<'_>, reader: &mut dyn io::Read| -> Result<()> {
+            let by_ext = metadata::category(e.name);
+            let digest = content::stream(reader, e.size, &mut io::sink(), by_ext == "json")?;
+            let inspection = inspector.classify(e.name, &digest.prefix, e.size);
+            let sidecar = (inspection.category == "json" && !e.directory)
+                .then(|| metadata_provider.parse_sidecar(e.name, &digest.json));
+            let kind = if e.directory {
+                "directory"
+            } else {
+                sidecar.as_ref().map_or(inspection.category, |s| s.kind)
+            };
+            insert.execute(params![
+                part_id,
+                e.name,
+                i64::try_from(e.ordinal)?,
+                kind,
+                i64::try_from(e.size)?,
+                digest.sha,
+                digest.blake,
+                Option::<String>::None,
+                if e.directory {
+                    "inventoried"
                 } else {
-                    sidecar.as_ref().map_or(inspection.category, |s| s.kind)
-                };
-                insert.execute(params![
-                    part_id,
-                    e.name,
-                    i64::try_from(e.ordinal)?,
-                    kind,
-                    i64::try_from(e.size)?,
-                    digest.sha,
-                    digest.blake,
-                    Option::<String>::None,
-                    if e.directory {
-                        "inventoried"
-                    } else {
-                        "pending"
-                    },
-                    sidecar.as_ref().and_then(|s| s.target.as_ref()),
-                    sidecar.as_ref().and_then(|s| s.title.as_ref()),
-                    sidecar.as_ref().and_then(|s| s.captured_epoch_utc)
-                ])?;
+                    "pending"
+                },
+                sidecar.as_ref().and_then(|s| s.target.as_ref()),
+                sidecar.as_ref().and_then(|s| s.title.as_ref()),
+                sidecar.as_ref().and_then(|s| s.captured_epoch_utc),
+                Option::<String>::None
+            ])?;
+            Ok(())
+        };
+
+        if options.quarantine_errors {
+            let mut insert_q = tx.prepare_cached(
+                "INSERT OR IGNORE INTO entries(part,path,ordinal,kind,size,sha,blake,output,state,error) VALUES(?,?,?,'quarantine',0,'','',NULL,'quarantine',?)",
+            )?;
+            let mut on_q = |q_path: &str, ordinal: u64, reason: &str| -> Result<()> {
+                insert_q.execute(params![part_id, q_path, i64::try_from(ordinal)?, reason])?;
                 Ok(())
-            })
-            .with_context(|| format!("scanning {part:?}"))?;
+            };
+            source::visit_quarantining(path, &mut on_q, &mut record_entry)
+                .with_context(|| format!("scanning {part:?}"))?;
+        } else {
+            source_adapter
+                .visit(path, &mut record_entry)
+                .with_context(|| format!("scanning {part:?}"))?;
+        }
     }
 
     let summary = reconciler.reconcile(&tx)?;
-    reconcile::assign_outputs(&tx, account, consolidate, template)?;
+    reconcile::assign_outputs(&tx, account, options.consolidate_exact, options.template)?;
+
+    if let Some(prev) = options.previous_job {
+        incremental::apply_previous_job_reuse(&tx, prev, account, dest_identity)?;
+    }
 
     tx.execute(
         "INSERT INTO events(operation,detail) VALUES('reconcile',?)",
@@ -221,13 +272,14 @@ fn inventory(
             "ambiguous": summary.ambiguous,
             "title_conflict": summary.title_conflict,
             "orphan": summary.orphan,
-            "template": template.as_str()
+            "template": options.template.as_str(),
+            "quarantine_errors": options.quarantine_errors
         })
         .to_string()],
     )?;
     tx.execute(
         "INSERT INTO events(operation,detail) VALUES('duplicates',?)",
-        [if consolidate {
+        [if options.consolidate_exact {
             "consolidate-exact"
         } else {
             "keep-all"

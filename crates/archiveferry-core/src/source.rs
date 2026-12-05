@@ -19,6 +19,7 @@ type Visitor<'a> = EntryVisitor<'a>;
 pub type ReaderOpener<'a> =
     dyn FnMut(&mut dyn FnMut(&mut dyn Read) -> Result<()>) -> Result<()> + 'a;
 pub type LazyVisitor<'a> = dyn FnMut(SourceEntry<'_>, &mut ReaderOpener<'_>) -> Result<()> + 'a;
+pub type QuarantineSink<'a> = dyn FnMut(&str, u64, &str) -> Result<()> + 'a;
 
 /// Local filesystem, ZIP and TGZ source adapter.
 pub struct LocalSourceAdapter;
@@ -92,9 +93,38 @@ pub fn visit(path: &Path, callback: &mut Visitor<'_>) -> Result<()> {
     })
 }
 
+/// Visit entries while quarantining individual unreadable, symlinked, unsafe or corrupt entries
+/// instead of aborting the entire export.
+pub fn visit_quarantining(
+    path: &Path,
+    on_quarantine: &mut QuarantineSink<'_>,
+    callback: &mut Visitor<'_>,
+) -> Result<()> {
+    visit_internal(path, Some(on_quarantine), &mut |item, open| {
+        open(&mut |reader| callback(item.clone(), reader))
+    })
+}
+
+/// Lazy variant of `visit_quarantining` for replay/resume on jobs with quarantined entries.
+pub fn visit_quarantining_lazy(
+    path: &Path,
+    on_quarantine: &mut QuarantineSink<'_>,
+    callback: &mut LazyVisitor<'_>,
+) -> Result<()> {
+    visit_internal(path, Some(on_quarantine), callback)
+}
+
 /// Visit entries in a directory, ZIP or TGZ lazily: `open` is only invoked if the caller
 /// decides to read the payload (leveraging random access in directories and ZIPs).
 pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
+    visit_internal(path, None, callback)
+}
+
+fn visit_internal(
+    path: &Path,
+    mut quarantine: Option<&mut QuarantineSink<'_>>,
+    callback: &mut LazyVisitor<'_>,
+) -> Result<()> {
     let mut budget = Budget::default();
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
@@ -103,28 +133,73 @@ pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
             .follow_links(false)
             .sort_by_file_name()
         {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    if let Some(q) = quarantine.as_deref_mut() {
+                        let p = err
+                            .path()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "<unreadable>".to_owned());
+                        q(&p, budget.entries, &format!("directory read error: {err}"))?;
+                        budget.entries += 1;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            };
             let relative = entry.path().strip_prefix(path)?;
-            let raw_name = relative
-                .to_str()
-                .context("non-UTF-8 input path")?
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            let Some(raw_str) = relative.to_str() else {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    q(
+                        &relative.to_string_lossy(),
+                        budget.entries,
+                        "non-UTF-8 input path",
+                    )?;
+                    budget.entries += 1;
+                    continue;
+                }
+                bail!("non-UTF-8 input path");
+            };
+            let raw_name = raw_str.replace(std::path::MAIN_SEPARATOR, "/");
             let ty = entry.file_type();
-            ensure!(
-                ty.is_dir() || ty.is_file(),
-                "unsupported link or special file {raw_name:?}"
-            );
+            if !(ty.is_dir() || ty.is_file()) {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    q(&raw_name, 0, "unsupported link or special file")?;
+                    continue;
+                }
+                bail!("unsupported link or special file {raw_name:?}");
+            }
+            let size = if ty.is_file() {
+                match entry.metadata() {
+                    Ok(m) => m.len(),
+                    Err(err) => {
+                        if let Some(q) = quarantine.as_deref_mut() {
+                            q(&raw_name, 0, &format!("metadata error: {err}"))?;
+                            continue;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                0
+            };
             let raw_item = Entry {
                 name: &raw_name,
                 ordinal: 0,
                 directory: ty.is_dir(),
-                size: if ty.is_file() {
-                    entry.metadata()?.len()
-                } else {
-                    0
-                },
+                size,
             };
-            let clean = budget.check_and_prepare(&raw_item)?;
+            let clean = match budget.check_and_prepare(&raw_item) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(q) = quarantine.as_deref_mut() {
+                        q(&raw_name, 0, &format!("{err:#}"))?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let item = Entry {
                 name: &clean,
                 ..raw_item
@@ -137,7 +212,14 @@ pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
                     f(&mut File::open(entry_path)?)
                 }
             };
-            callback(item, &mut open).with_context(|| format!("entry {clean:?}"))?;
+            if let Err(err) = callback(item, &mut open).with_context(|| format!("entry {clean:?}"))
+            {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    q(&clean, 0, &format!("{err:#}"))?;
+                    continue;
+                }
+                return Err(err);
+            }
         }
         return Ok(());
     }
@@ -152,45 +234,90 @@ pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
         let zip = ZipArchive::from_file(file, &mut buf)?;
         let mut entries = zip.entries(&mut buf);
         while let Some(e) = entries.next_entry()? {
-            let flags = e.flags();
-            ensure!(
-                !flags.is_encrypted() && !flags.has_strong_encryption() && !flags.is_masked(),
-                "encrypted ZIP not supported"
-            );
-            let mode = e.mode().value() & 0o170000;
-            ensure!(
-                matches!(mode, 0 | 0o100000 | 0o040000),
-                "unsupported ZIP link or special entry"
-            );
+            let ordinal = budget.entries;
             let raw = e.file_path();
-            let raw_name = std::str::from_utf8(raw.as_ref())?;
+            let lossy_name = String::from_utf8_lossy(raw.as_ref()).into_owned();
+            let flags = e.flags();
+            if flags.is_encrypted() || flags.has_strong_encryption() || flags.is_masked() {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    budget.entries += 1;
+                    q(&lossy_name, ordinal, "encrypted ZIP entry not supported")?;
+                    continue;
+                }
+                bail!("encrypted ZIP not supported");
+            }
+            let mode = e.mode().value() & 0o170000;
+            if !matches!(mode, 0 | 0o100000 | 0o040000) {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    budget.entries += 1;
+                    q(
+                        &lossy_name,
+                        ordinal,
+                        "unsupported ZIP link or special entry",
+                    )?;
+                    continue;
+                }
+                bail!("unsupported ZIP link or special entry");
+            }
+            let raw_name = match std::str::from_utf8(raw.as_ref()) {
+                Ok(s) => s,
+                Err(err) => {
+                    if let Some(q) = quarantine.as_deref_mut() {
+                        budget.entries += 1;
+                        q(&lossy_name, ordinal, &format!("non-UTF-8 ZIP path: {err}"))?;
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            };
             let size = e.uncompressed_size_hint();
-            ensure!(
-                size <= e
-                    .compressed_size_hint()
+            if size
+                > e.compressed_size_hint()
                     .saturating_mul(1024)
-                    .saturating_add(1 << 20),
-                "ZIP ratio exceeds limit"
-            );
+                    .saturating_add(1 << 20)
+            {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    budget.entries += 1;
+                    q(raw_name, ordinal, "ZIP ratio exceeds limit")?;
+                    continue;
+                }
+                bail!("ZIP ratio exceeds limit");
+            }
             let raw_item = Entry {
                 name: raw_name,
-                ordinal: budget.entries,
+                ordinal,
                 size,
                 directory: e.is_dir() || mode == 0o040000,
             };
-            let clean = budget.check_and_prepare(&raw_item)?;
+            let clean = match budget.check_and_prepare(&raw_item) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(q) = quarantine.as_deref_mut() {
+                        q(raw_name, ordinal, &format!("{err:#}"))?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let item = Entry {
                 name: &clean,
                 ..raw_item
             };
             let method = e.compression_method();
-            ensure!(
-                matches!(
-                    method,
-                    CompressionMethod::STORE | CompressionMethod::DEFLATE
-                ),
-                "unsupported ZIP compression {method:?}"
-            );
+            if !matches!(
+                method,
+                CompressionMethod::STORE | CompressionMethod::DEFLATE
+            ) {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    q(
+                        &clean,
+                        ordinal,
+                        &format!("unsupported ZIP compression {method:?}"),
+                    )?;
+                    continue;
+                }
+                bail!("unsupported ZIP compression {method:?}");
+            }
             let wayfinder = e.wayfinder();
             let mut open = |f: &mut dyn FnMut(&mut dyn Read) -> Result<()>| -> Result<()> {
                 let data = zip.get_entry(wayfinder)?;
@@ -203,7 +330,14 @@ pub fn visit_lazy(path: &Path, callback: &mut LazyVisitor<'_>) -> Result<()> {
                     other => bail!("unsupported ZIP compression {other:?}"),
                 }
             };
-            callback(item, &mut open).with_context(|| format!("entry {clean:?}"))?;
+            if let Err(err) = callback(item, &mut open).with_context(|| format!("entry {clean:?}"))
+            {
+                if let Some(q) = quarantine.as_deref_mut() {
+                    q(&clean, ordinal, &format!("{err:#}"))?;
+                    continue;
+                }
+                return Err(err);
+            }
         }
         ensure!(
             budget.entries == zip.entries_hint(),

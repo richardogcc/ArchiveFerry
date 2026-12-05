@@ -246,10 +246,18 @@ fn destination_matches_fast(root: &Path, relative: &str, size: u64) -> bool {
 }
 
 pub fn migrate(job: &Path) -> Result<()> {
-    migrate_with_profile(job, ExecutionProfile::Balanced)
+    migrate_with_options(job, ExecutionProfile::Balanced, false)
 }
 
 pub fn migrate_with_profile(job: &Path, profile: ExecutionProfile) -> Result<()> {
+    migrate_with_options(job, profile, false)
+}
+
+pub fn migrate_with_options(
+    job: &Path,
+    profile: ExecutionProfile,
+    continue_on_error: bool,
+) -> Result<()> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
@@ -259,17 +267,73 @@ pub fn migrate_with_profile(job: &Path, profile: ExecutionProfile) -> Result<()>
             [],
             |r| r.get(0),
         )?;
-        // On a fresh run, validate every source digest before creating any destination directory.
-        // On resume, validate all remaining pending/failed entries while skipping re-decompression
-        // of already-verified outputs whose destination regular file still matches length.
-        replay(&mut conn, &target, false, profile, already_verified > 0)?;
+        let has_quarantine: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE state='quarantine')",
+            [],
+            |r| r.get(0),
+        )?;
+        replay(
+            &mut conn,
+            &target,
+            false,
+            profile,
+            already_verified > 0,
+            has_quarantine,
+            continue_on_error,
+        )?;
         let _destination_guard = target.lock_files(true)?;
-        replay(&mut conn, &target, true, profile, already_verified > 0)?;
+        replay(
+            &mut conn,
+            &target,
+            true,
+            profile,
+            already_verified > 0,
+            has_quarantine,
+            continue_on_error,
+        )?;
+        if has_quarantine {
+            write_quarantine_manifest(&conn, &target)?;
+        }
         Ok(())
     })();
     target.record_sync(&conn)?;
     log_outcome(&conn, "migrate", &result)?;
     result
+}
+
+fn write_quarantine_manifest(conn: &Connection, target: &Target) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut stmt = conn.prepare(
+        "SELECT e.id,p.path,e.path,e.ordinal,e.error FROM entries e JOIN parts p ON p.id=e.part WHERE e.state='quarantine' ORDER BY e.id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut buf = Vec::new();
+    while let Some(r) = rows.next()? {
+        serde_json::to_writer(
+            &mut buf,
+            &serde_json::json!({
+                "id": r.get::<_, i64>(0)?,
+                "part": r.get::<_, String>(1)?,
+                "path": r.get::<_, String>(2)?,
+                "ordinal": r.get::<_, i64>(3)?,
+                "reason": r.get::<_, Option<String>>(4)?
+            }),
+        )?;
+        buf.push(b'\n');
+    }
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let sha = format!("{:x}", Sha256::digest(&buf));
+    let rel = format!("Quarantine/quarantine-{}.jsonl", &sha[..12]);
+    publish(
+        conn,
+        target,
+        &rel,
+        &mut buf.as_slice(),
+        buf.len() as u64,
+        &sha,
+    )
 }
 
 fn log_outcome(conn: &Connection, op: &str, result: &Result<()>) -> Result<()> {
@@ -312,6 +376,8 @@ fn replay(
     copy: bool,
     profile: ExecutionProfile,
     resuming: bool,
+    has_quarantine: bool,
+    continue_on_error: bool,
 ) -> Result<()> {
     let parts_list: Vec<(i64, String)> = {
         let mut parts = conn.prepare("SELECT id,path FROM parts ORDER BY id")?;
@@ -320,12 +386,19 @@ fn replay(
     };
 
     let mut seen: i64 = 0;
+    let mut failed_count: usize = 0;
     let mut dirty_dirs: HashSet<PathBuf> = HashSet::new();
     let mut pending_verified: Vec<i64> = Vec::new();
     let batch_size = profile.batch_size();
 
     for (part_id, path) in parts_list {
-        let part_result = source::visit_lazy(Path::new(&path), &mut |e, open| {
+        let mut on_q = |_name: &str, _ord: u64, _reason: &str| -> Result<()> {
+            // Quarantine rows were already recorded during planning; skip during replay.
+            Ok(())
+        };
+        let mut visitor = |e: source::Entry<'_>,
+                           open: &mut source::ReaderOpener<'_>|
+         -> Result<()> {
             let (id, kind, size, sha, output, state): (
                 i64,
                 String,
@@ -340,6 +413,10 @@ fn replay(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .context("entry missing from plan; create a new job")?;
+            if state == "quarantine" {
+                seen += 1;
+                return Ok(());
+            }
             let expected_size = u64::try_from(size)?;
             ensure!(
                 expected_size == e.size && e.directory == (kind == "directory"),
@@ -407,6 +484,10 @@ fn replay(
                                 "UPDATE entries SET state='failed',error=? WHERE id=?",
                                 params![format!("{err:#}"), id],
                             )?;
+                            failed_count += 1;
+                            if continue_on_error {
+                                return Ok(());
+                            }
                             return Err(err);
                         }
                     }
@@ -418,7 +499,13 @@ fn replay(
                 }
                 Ok(())
             })
-        })
+        };
+
+        let part_result = if has_quarantine {
+            source::visit_quarantining_lazy(Path::new(&path), &mut on_q, &mut visitor)
+        } else {
+            source::visit_lazy(Path::new(&path), &mut visitor)
+        }
         .with_context(|| format!("source part {part_id}"));
 
         if let Err(err) = part_result {
@@ -428,12 +515,24 @@ fn replay(
     }
 
     flush_checkpoint(conn, target, &mut dirty_dirs, &mut pending_verified)?;
-    let count: i64 = conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?;
+    let expected_count: i64 = if has_quarantine {
+        conn.query_row(
+            "SELECT count(*) FROM entries WHERE state <> 'quarantine'",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?
+    };
     ensure!(
-        seen == count,
-        "source inventory changed; expected {count}, found {seen}"
+        seen == expected_count,
+        "source inventory changed; expected {expected_count}, found {seen}"
     );
-    target.check()
+    target.check()?;
+    if failed_count > 0 {
+        bail!("{failed_count} entries failed during migration; inspect report for partial results");
+    }
+    Ok(())
 }
 
 pub(crate) fn publish(

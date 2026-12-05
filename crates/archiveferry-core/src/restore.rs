@@ -1,5 +1,7 @@
 use crate::{
-    db, jpeg, lock, paths,
+    db,
+    exiftool::ExifToolSession,
+    jpeg, lock, paths,
     transfer::{Target, check_file, publish},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -320,6 +322,519 @@ pub fn export_xmp(job: &Path, media: i64) -> Result<Value> {
         &xmp_sha,
     )?;
     target.record_sync(&conn)?;
+    conn.execute(
+        "UPDATE restorations SET verified=1 WHERE media=? AND sidecar=? AND output=?",
+        params![media, sidecar, out],
+    )?;
+    conn.execute(
+        "INSERT INTO events(operation,detail) VALUES('export-xmp',?)",
+        [json!({"media":media,"sidecar":sidecar,"media_output":media_output,"xmp_output":out,"sha256":xmp_sha}).to_string()],
+    )?;
+    Ok(json!({
+        "media_id": media,
+        "sidecar_id": sidecar,
+        "media_output": media_output,
+        "xmp_output": out,
+        "xmp_sha256": xmp_sha,
+        "capture_utc": iso_utc,
+        "favorite": favorite,
+    }))
+}
+
+fn is_raw_or_unsafe_embed_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "dng"
+            | "nef"
+            | "cr2"
+            | "cr3"
+            | "arw"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "bmp"
+            | "gif"
+    )
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "m4v" | "3gp")
+}
+
+fn is_safe_embed_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "heic" | "heif" | "avif"
+    )
+}
+
+fn json_nonzero_gps(gps: &Value) -> Option<(f64, f64, Option<f64>)> {
+    let lat = gps.get("latitude")?.as_f64()?;
+    let lon = gps.get("longitude")?.as_f64()?;
+    // Explicitly reject provider zero sentinel (0.0, 0.0) without separate corroboration.
+    if lat.abs() < 1e-9 && lon.abs() < 1e-9 {
+        return None;
+    }
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let alt = gps.get("altitude").and_then(Value::as_f64);
+    Some((lat, lon, alt))
+}
+
+fn sanitize_tag_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() || c == ' ')
+        .take(2048)
+        .collect()
+}
+
+/// Restore missing EXIF, IPTC, XMP and QuickTime metadata across one or all verified media items
+/// using a single persistent ExifTool `-stay_open` session.
+///
+/// Policy:
+/// - Originals are never modified; derivatives are written under `Derivatives/` and verified.
+/// - Valid existing embedded metadata is preserved unless `overwrite_existing` is true.
+/// - RAW formats, unsupported containers and Motion Photos (trailing payload detected)
+///   automatically receive normalized XMP sidecars under `Sidecars/` instead of embedded writes.
+pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) -> Result<Value> {
+    let _guard = lock(job)?;
+    let mut conn = db(job)?;
+    let target = Target::open(&conn)?;
+    let _destination_guard = target.lock_files(true)?;
+
+    struct Candidate {
+        media_id: i64,
+        kind: String,
+        output: String,
+        sha: String,
+        size: i64,
+        sidecar_id: i64,
+        evidence_output: String,
+        evidence_size: i64,
+        evidence_sha: String,
+        exif_date: Option<String>,
+        iso_date: Option<String>,
+    }
+
+    let mut candidates = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT m.id,m.kind,m.output,m.sha,m.size,s.id,s.output,s.size,s.sha,
+                    CASE WHEN s.captured IS NOT NULL THEN strftime('%Y:%m:%d %H:%M:%S',s.captured,'unixepoch') END,
+                    CASE WHEN s.captured IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%SZ',s.captured,'unixepoch') END
+             FROM entries m JOIN entries s ON s.media_id=m.id
+             WHERE m.kind IN ('photo','video') AND m.state='verified' AND s.state='verified'
+             ORDER BY m.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if !media_ids.is_empty() && !media_ids.contains(&id) {
+                continue;
+            }
+            candidates.push(Candidate {
+                media_id: id,
+                kind: r.get(1)?,
+                output: r.get(2)?,
+                sha: r.get(3)?,
+                size: r.get(4)?,
+                sidecar_id: r.get(5)?,
+                evidence_output: r.get(6)?,
+                evidence_size: r.get(7)?,
+                evidence_sha: r.get(8)?,
+                exif_date: r.get(9)?,
+                iso_date: r.get(10)?,
+            });
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(json!({
+            "restored_embedded": 0,
+            "exported_xmp_fallback": 0,
+            "skipped_up_to_date": 0,
+            "errors": 0,
+            "results": []
+        }));
+    }
+
+    ensure_schema_v3(job, &mut conn)?;
+    let mut session: Option<ExifToolSession> = None;
+    let mut restored_embedded = 0usize;
+    let mut exported_xmp_fallback = 0usize;
+    let mut skipped_up_to_date = 0usize;
+    let mut errors = 0usize;
+    let mut results = Vec::new();
+
+    for c in candidates {
+        let evidence_path = paths::output(&target.root, &c.evidence_output, false)?;
+        check_file(&evidence_path, c.evidence_size.try_into()?, &c.evidence_sha)?;
+        let raw_json = read_limited(&evidence_path, 1024 * 1024)?;
+        let meta: Value = serde_json::from_slice(&raw_json)?;
+
+        let ext = c
+            .output
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let src_path = paths::output(&target.root, &c.output, false)?;
+        let size_u64 = u64::try_from(c.size)?;
+        let mut motion_trailer = false;
+        if (ext == "jpg" || ext == "jpeg") && size_u64 <= MAX_JPEG {
+            let bytes = read_limited(&src_path, MAX_JPEG)?;
+            if jpeg::trailing_payload_offset(&bytes).is_some() {
+                motion_trailer = true;
+            }
+        }
+
+        let can_embed = !motion_trailer
+            && !is_raw_or_unsafe_embed_ext(&ext)
+            && (is_safe_embed_image_ext(&ext) || is_video_ext(&ext))
+            && size_u64 <= (256 << 20);
+
+        if !can_embed {
+            let xmp = write_xmp_internal(
+                &conn,
+                &target,
+                XmpRequest {
+                    media: c.media_id,
+                    media_output: &c.output,
+                    sha: &c.sha,
+                    sidecar: c.sidecar_id,
+                    meta: &meta,
+                    iso_utc: c.iso_date.as_deref(),
+                },
+            )?;
+            exported_xmp_fallback += 1;
+            results.push(json!({
+                "media_id": c.media_id,
+                "mode": "xmp-sidecar",
+                "reason": if motion_trailer { "motion-photo-preserved" } else { "format-sidecar-policy" },
+                "detail": xmp
+            }));
+            continue;
+        }
+
+        if session.is_none() {
+            session = Some(ExifToolSession::start()?);
+        }
+        let et = session.as_mut().expect("session started");
+
+        let staging = tempfile::tempdir_in(job)?;
+        let work_file = staging.path().join(format!("work.{ext}"));
+        fs::copy(&src_path, &work_file)?;
+        check_file(&work_file, size_u64, &c.sha)?;
+
+        let read_list = [
+            "-ExifIFD:DateTimeOriginal",
+            "-QuickTime:CreateDate",
+            "-EXIF:GPSLatitude",
+            "-EXIF:GPSLongitude",
+            "-XMP-dc:Description",
+            "-EXIF:ImageDescription",
+            "-XMP-dc:Title",
+            "-XMP-xmp:Rating",
+        ];
+        let before = et.read_tags(&work_file, &read_list)?;
+        let before_obj = &before[0];
+
+        let mut assignments: Vec<String> = Vec::new();
+        let mut verify_tags: Vec<(&str, String)> = Vec::new();
+
+        // 1. Capture date
+        if let Some(ref exif_dt) = c.exif_date {
+            if c.kind == "video" || is_video_ext(&ext) {
+                let has_qt = before_obj
+                    .get("QuickTime:CreateDate")
+                    .is_some_and(|v| !v.is_null());
+                if overwrite_existing || !has_qt {
+                    assignments.push(format!("-QuickTime:CreateDate={exif_dt}"));
+                    verify_tags.push(("QuickTime:CreateDate", exif_dt.clone()));
+                    if let Some(ref iso) = c.iso_date {
+                        assignments.push(format!("-Keys:CreationDate={iso}"));
+                    }
+                }
+            } else {
+                let has_dt = before_obj
+                    .get("ExifIFD:DateTimeOriginal")
+                    .is_some_and(|v| !v.is_null());
+                if overwrite_existing || !has_dt {
+                    assignments.push(format!("-ExifIFD:DateTimeOriginal={exif_dt}"));
+                    assignments.push("-ExifIFD:OffsetTimeOriginal=+00:00".to_owned());
+                    verify_tags.push(("ExifIFD:DateTimeOriginal", exif_dt.clone()));
+                }
+            }
+        }
+
+        // 2. Non-zero GPS (prefer geoDataExif when non-zero, else geoData)
+        let has_gps = before_obj
+            .get("EXIF:GPSLatitude")
+            .is_some_and(|v| !v.is_null())
+            && before_obj
+                .get("EXIF:GPSLongitude")
+                .is_some_and(|v| !v.is_null());
+        if (overwrite_existing || !has_gps)
+            && !is_video_ext(&ext)
+            && let Some((lat, lon, alt)) = json_nonzero_gps(&meta["geoDataExif"])
+                .or_else(|| json_nonzero_gps(&meta["geoData"]))
+        {
+            assignments.push(format!("-EXIF:GPSLatitude={}", lat.abs()));
+            assignments.push(format!(
+                "-EXIF:GPSLatitudeRef={}",
+                if lat >= 0.0 { "N" } else { "S" }
+            ));
+            assignments.push(format!("-EXIF:GPSLongitude={}", lon.abs()));
+            assignments.push(format!(
+                "-EXIF:GPSLongitudeRef={}",
+                if lon >= 0.0 { "E" } else { "W" }
+            ));
+            if let Some(a) = alt
+                && a.abs() > 1e-6
+            {
+                assignments.push(format!("-EXIF:GPSAltitude={}", a.abs()));
+                assignments.push(format!(
+                    "-EXIF:GPSAltitudeRef={}",
+                    if a >= 0.0 { "0" } else { "1" }
+                ));
+            }
+        }
+
+        // 3. Description / Title / Favorite
+        let has_desc = before_obj
+            .get("XMP-dc:Description")
+            .is_some_and(|v| !v.is_null())
+            || before_obj
+                .get("EXIF:ImageDescription")
+                .is_some_and(|v| !v.is_null());
+        if let Some(desc) = meta["description"].as_str().filter(|s| !s.is_empty())
+            && (overwrite_existing || !has_desc)
+        {
+            let clean = sanitize_tag_value(desc);
+            assignments.push(format!("-XMP-dc:Description={clean}"));
+            if !is_video_ext(&ext) {
+                assignments.push(format!("-EXIF:ImageDescription={clean}"));
+                assignments.push(format!("-IPTC:Caption-Abstract={clean}"));
+            }
+            verify_tags.push(("XMP-dc:Description", clean));
+        }
+
+        let has_title = before_obj.get("XMP-dc:Title").is_some_and(|v| !v.is_null());
+        if let Some(title) = meta["title"].as_str().filter(|s| !s.is_empty())
+            && (overwrite_existing || !has_title)
+        {
+            let clean = sanitize_tag_value(title);
+            assignments.push(format!("-XMP-dc:Title={clean}"));
+        }
+
+        let has_rating = before_obj
+            .get("XMP-xmp:Rating")
+            .is_some_and(|v| !v.is_null());
+        if meta["favorited"].as_bool() == Some(true) && (overwrite_existing || !has_rating) {
+            assignments.push("-XMP-xmp:Rating=5".to_owned());
+        }
+
+        if assignments.is_empty() {
+            skipped_up_to_date += 1;
+            results.push(json!({
+                "media_id": c.media_id,
+                "mode": "skipped-already-present"
+            }));
+            continue;
+        }
+
+        if let Err(err) = et.write_tags(&work_file, &assignments) {
+            errors += 1;
+            conn.execute(
+                "INSERT INTO events(operation,detail) VALUES('restore-error',?)",
+                [format!("media {}: {err:#}", c.media_id)],
+            )?;
+            results.push(json!({
+                "media_id": c.media_id,
+                "mode": "error",
+                "error": format!("{err:#}")
+            }));
+            continue;
+        }
+
+        // Independent readback verification via persistent ExifTool
+        let after = et.read_tags(&work_file, &read_list)?;
+        let after_obj = &after[0];
+        let mut readback_ok = true;
+        for (tag_key, expected_val) in &verify_tags {
+            if after_obj.get(*tag_key).and_then(Value::as_str) != Some(expected_val.as_str()) {
+                readback_ok = false;
+                break;
+            }
+        }
+        if !readback_ok {
+            errors += 1;
+            conn.execute(
+                "INSERT INTO events(operation,detail) VALUES('restore-error',?)",
+                [format!("media {}: ExifTool readback mismatch", c.media_id)],
+            )?;
+            results.push(json!({
+                "media_id": c.media_id,
+                "mode": "error",
+                "error": "ExifTool readback mismatch"
+            }));
+            continue;
+        }
+
+        let derived_meta = fs::metadata(&work_file)?;
+        let derived_size = derived_meta.len();
+        let mut hasher = Sha256::new();
+        let mut f = fs::File::open(&work_file)?;
+        std::io::copy(&mut f, &mut hasher)?;
+        let derived_sha = format!("{:x}", hasher.finalize());
+        let out_rel = format!("Derivatives/{derived_sha}.{ext}");
+        let date_col = c.exif_date.as_deref().unwrap_or("unknown");
+
+        conn.execute(
+            "INSERT OR IGNORE INTO restorations(media,sidecar,output,source_sha,sha,size,date,tool) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                c.media_id,
+                c.sidecar_id,
+                out_rel,
+                c.sha,
+                derived_sha,
+                i64::try_from(derived_size)?,
+                date_col,
+                format!("exiftool-batch-{}", et.version())
+            ],
+        )?;
+        conn.execute(
+            "UPDATE restorations SET verified=0 WHERE media=? AND sidecar=? AND output=?",
+            params![c.media_id, c.sidecar_id, out_rel],
+        )?;
+        let mut reader = fs::File::open(&work_file)?;
+        publish(
+            &conn,
+            &target,
+            &out_rel,
+            &mut reader,
+            derived_size,
+            &derived_sha,
+        )?;
+        target.record_sync(&conn)?;
+        conn.execute(
+            "UPDATE restorations SET verified=1 WHERE media=? AND sidecar=? AND output=?",
+            params![c.media_id, c.sidecar_id, out_rel],
+        )?;
+        conn.execute(
+            "INSERT INTO events(operation,detail) VALUES('restore-metadata',?)",
+            [json!({
+                "media": c.media_id,
+                "sidecar": c.sidecar_id,
+                "original_sha256": c.sha,
+                "derived_sha256": derived_sha,
+                "output": out_rel,
+                "before": before_obj,
+                "after": after_obj,
+                "tool": et.version()
+            })
+            .to_string()],
+        )?;
+        restored_embedded += 1;
+        results.push(json!({
+            "media_id": c.media_id,
+            "mode": "embedded-derivative",
+            "output": out_rel,
+            "original_sha256": c.sha,
+            "derived_sha256": derived_sha,
+            "tags_written": assignments.len()
+        }));
+    }
+
+    Ok(json!({
+        "restored_embedded": restored_embedded,
+        "exported_xmp_fallback": exported_xmp_fallback,
+        "skipped_up_to_date": skipped_up_to_date,
+        "errors": errors,
+        "results": results
+    }))
+}
+
+struct XmpRequest<'a> {
+    media: i64,
+    media_output: &'a str,
+    sha: &'a str,
+    sidecar: i64,
+    meta: &'a Value,
+    iso_utc: Option<&'a str>,
+}
+
+fn write_xmp_internal(conn: &Connection, target: &Target, req: XmpRequest<'_>) -> Result<Value> {
+    let media = req.media;
+    let media_output = req.media_output;
+    let sha = req.sha;
+    let sidecar = req.sidecar;
+    let v = req.meta;
+    let iso_utc = req.iso_utc;
+    let title = v["title"].as_str().unwrap_or("");
+    let description = v["description"].as_str().unwrap_or("");
+    let favorite = v["favorited"].as_bool().unwrap_or(false);
+
+    let mut xmp = String::new();
+    xmp.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
+    xmp.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+    xmp.push_str("  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
+    xmp.push_str("    <rdf:Description rdf:about=\"\"\n");
+    xmp.push_str("      xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n");
+    xmp.push_str("      xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n");
+    xmp.push_str("      xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\">\n");
+    if let Some(ts) = iso_utc {
+        xmp.push_str(&format!(
+            "      <photoshop:DateCreated>{}</photoshop:DateCreated>\n",
+            xml_escape(ts)
+        ));
+    }
+    if !title.is_empty() {
+        xmp.push_str(&format!(
+            "      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>\n",
+            xml_escape(title)
+        ));
+    }
+    if !description.is_empty() {
+        xmp.push_str(&format!(
+            "      <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>\n",
+            xml_escape(description)
+        ));
+    }
+    if favorite {
+        xmp.push_str("      <xmp:Rating>5</xmp:Rating>\n");
+    }
+    xmp.push_str("    </rdf:Description>\n");
+    xmp.push_str("  </rdf:RDF>\n");
+    xmp.push_str("</x:xmpmeta>\n");
+    xmp.push_str("<?xpacket end=\"w\"?>\n");
+
+    let xmp_bytes = xmp.into_bytes();
+    let xmp_sha = format!("{:x}", Sha256::digest(&xmp_bytes));
+    let out = format!("Sidecars/{media}-{}.xmp", &xmp_sha[..16]);
+    let byte_len = xmp_bytes.len() as i64;
+    let date_val = iso_utc.unwrap_or("unknown");
+
+    conn.execute(
+        "INSERT OR IGNORE INTO restorations(media,sidecar,output,source_sha,sha,size,date,tool) VALUES(?,?,?,?,?,?,?,?)",
+        params![media, sidecar, out, sha, xmp_sha, byte_len, date_val, "archiveferry-xmp-v1"],
+    )?;
+    conn.execute(
+        "UPDATE restorations SET verified=0 WHERE media=? AND sidecar=? AND output=?",
+        params![media, sidecar, out],
+    )?;
+    publish(
+        conn,
+        target,
+        &out,
+        &mut xmp_bytes.as_slice(),
+        byte_len as u64,
+        &xmp_sha,
+    )?;
+    target.record_sync(conn)?;
     conn.execute(
         "UPDATE restorations SET verified=1 WHERE media=? AND sidecar=? AND output=?",
         params![media, sidecar, out],
