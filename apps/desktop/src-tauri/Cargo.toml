@@ -6,6 +6,10 @@ license = "Apache-2.0"
 rust-version = "1.96"
 description = "Cross-platform Tauri desktop application for ArchiveFerry"
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
