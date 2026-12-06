@@ -156,10 +156,7 @@ pub fn catalog_with_options(job: &Path, mut out: impl Write, skip_verify: bool) 
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
     let root = Path::new(&root);
-    ensure!(
-        paths::identity(root)? == identity,
-        "destination identity changed"
-    );
+    let identity = transfer::verify_or_reconcile_remount(&c, root, &identity)?;
     c.execute_batch("CREATE TEMP TABLE folders(entry INTEGER PRIMARY KEY,parent TEXT NOT NULL); CREATE INDEX temp.folder_index ON folders(parent);")?;
     let mut insert = c.prepare("INSERT INTO folders VALUES(?,?)")?;
     let mut entries =

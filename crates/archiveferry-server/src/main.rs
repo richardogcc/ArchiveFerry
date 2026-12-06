@@ -551,6 +551,30 @@ async fn post_cancel(
     Json(json!({"job": job, "cancel_requested": signalled})).into_response()
 }
 
+async fn post_rebind(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<JobBody>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, true) {
+        return e.into_response();
+    }
+    let job = match state.confine_existing(&body.job) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let status = engine::rebind_destination(&job)?;
+        Ok(json!({"job": job, "status": status}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => api_err(e).into_response(),
+        Err(e) => api_err(e.into()).into_response(),
+    }
+}
+
 async fn post_verify(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -932,6 +956,7 @@ fn build_router(state: AppState, static_dir: Option<&Path>) -> Router {
         .route("/api/plan", post(post_plan))
         .route("/api/migrate", post(post_migrate))
         .route("/api/cancel", post(post_cancel))
+        .route("/api/rebind", post(post_rebind))
         .route("/api/verify", post(post_verify))
         .route("/api/conflicts", get(get_conflicts))
         .route("/api/resolve", post(post_resolve))

@@ -32,7 +32,7 @@ pub use source::expand_archive_directory;
 mod transfer;
 pub use transfer::{
     ExecutionProfile, MigrateOptions, migrate, migrate_with_config, migrate_with_options,
-    migrate_with_profile, verify, verify_with_workers,
+    migrate_with_profile, rebind_destination, verify, verify_with_workers,
 };
 
 use crate::{
@@ -855,6 +855,50 @@ mod tests {
         // Valid idle job folder is cleanly removed
         delete_job_state(&root, &job)?;
         assert!(!job.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remount_auto_verifies_existing_files_and_rejects_empty_replacement() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let job = temp.path().join("job");
+        fs::create_dir_all(&src)?;
+        fs::create_dir_all(&dst)?;
+        fs::write(src.join("photo.jpg"), b"\xff\xd8\xffremount-proof")?;
+
+        plan(&job, &dst, &[src], "test")?;
+        migrate(&job)?;
+
+        // Simulate macOS/Linux SMB remount assigning a new st_dev while files remain intact.
+        {
+            let conn = db(&job)?;
+            conn.execute("UPDATE job SET identity='999999:999999'", [])?;
+        }
+        // Must cryptographically verify existing destination bytes and resume/verify automatically.
+        verify(&job)?;
+        {
+            let conn = db(&job)?;
+            let ev_count: i64 = conn.query_row(
+                "SELECT count(*) FROM events WHERE operation='remount-verified'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ev_count, 1);
+        }
+
+        // Now simulate a detached mountpoint replaced with an empty directory + stale identity.
+        let detached = temp.path().join("dst-detached");
+        fs::rename(&dst, &detached)?;
+        fs::create_dir(&dst)?;
+        {
+            let conn = db(&job)?;
+            conn.execute("UPDATE job SET identity='888888:888888'", [])?;
+        }
+        // Must fail closed on both verify and explicit rebind when verified files are missing!
+        assert!(verify(&job).is_err());
+        assert!(rebind_destination(&job).is_err());
         Ok(())
     }
 }

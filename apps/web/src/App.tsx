@@ -495,7 +495,17 @@ export function App() {
     }
   };
 
+  const handleRebind = async (targetJob = job) => {
+    if (!targetJob) return;
+    const res = await runAction(() => api.rebindDestination(token, targetJob), t.rebindOk);
+    if (res && targetJob === job) {
+      setStatusEnv(res);
+    }
+    void loadEnvironment(token);
+  };
+
   const handleVerify = async (targetJob = job) => {
+    if (targetJob && targetJob !== job) setJob(targetJob);
     const res = await runAction(
       () => api.verify(token, targetJob),
       lang === "es"
@@ -668,7 +678,21 @@ export function App() {
           </section>
         )}
 
-        {notice && <div className={`banner ${notice.kind}`}>{notice.text}</div>}
+        {notice && (
+          <div className={`banner ${notice.kind}`}>
+            <div>{notice.text}</div>
+            {notice.kind === "err" &&
+              notice.text.toLowerCase().includes("destination identity changed") &&
+              job && (
+                <div className="row" style={{ marginTop: "0.6rem" }}>
+                  <span style={{ fontSize: "0.82rem" }}>{t.rebindHint}</span>
+                  <button disabled={busy} onClick={() => void handleRebind(job)}>
+                    🔄 {t.rebindBtn}
+                  </button>
+                </div>
+              )}
+          </div>
+        )}
 
         {/* ===================== WIZARD VIEW ===================== */}
         {view === "wizard" && (

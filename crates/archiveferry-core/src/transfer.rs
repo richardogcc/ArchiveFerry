@@ -148,6 +148,96 @@ impl DestinationAdapter for Target {
     }
 }
 
+/// When a mounted NAS share (SMB/NFS) or external drive is unmounted and remounted on macOS/Linux,
+/// the kernel assigns a new VFS device ID (`st_dev`) even though the physical share and files are
+/// identical. Rather than silently trusting the new mount, prove cryptographically that up to 3
+/// previously verified non-empty outputs exist at `root` and match their recorded 256-bit SHA-256.
+pub(crate) fn verify_or_reconcile_remount(
+    conn: &Connection,
+    root: &Path,
+    recorded_identity: &str,
+) -> Result<String> {
+    let current = paths::identity(root)?;
+    if current == recorded_identity {
+        return Ok(current);
+    }
+    let samples: Vec<(String, u64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT output,size,sha FROM entries WHERE state='verified' AND output IS NOT NULL AND size>0 ORDER BY id LIMIT 3",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((
+                r.get::<_, String>(0)?,
+                u64::try_from(r.get::<_, i64>(1)?)?,
+                r.get::<_, String>(2)?,
+            ));
+        }
+        out
+    };
+    if samples.is_empty() {
+        bail!("destination identity changed; restore the original mount");
+    }
+    for (relative, size, sha) in &samples {
+        let Ok(path) = paths::output(root, relative, false) else {
+            bail!("destination identity changed; restore the original mount");
+        };
+        if check_file(&path, *size, sha).is_err() {
+            bail!("destination identity changed; restore the original mount");
+        }
+    }
+    conn.execute("UPDATE job SET identity=?", [&current])?;
+    SqliteAuditLogger(conn).record(
+        "remount-verified",
+        &format!(
+            "destination mount ID changed from {recorded_identity} to {current}; cryptographically verified via {} existing destination file(s)",
+            samples.len()
+        ),
+    )?;
+    Ok(current)
+}
+
+/// Explicitly confirm a remounted destination for a planned job whose mount ID (`st_dev`) changed
+/// (for example after rebooting a NAS or reconnecting an external drive before copying any files).
+/// If files were already verified on the destination, still requires cryptographic SHA-256 proof
+/// so a partially completed job can never be rebound to an empty or wrong disk.
+pub fn rebind_destination(job: &Path) -> Result<serde_json::Value> {
+    let _guard = lock(job)?;
+    let conn = db(job)?;
+    let (root_str, recorded_identity, ready): (String, String, bool) =
+        conn.query_row("SELECT destination,identity,ready FROM job", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    ensure!(
+        ready,
+        "inventory incomplete; inspect status and create a fresh plan"
+    );
+    let root = paths::existing(Path::new(&root_str))
+        .context("destination folder is not currently mounted or accessible")?;
+    let current = paths::identity(&root)?;
+    if current == recorded_identity {
+        return crate::reporting::status(job);
+    }
+    let verified_nonempty: i64 = conn.query_row(
+        "SELECT count(*) FROM entries WHERE state='verified' AND output IS NOT NULL AND size>0",
+        [],
+        |r| r.get(0),
+    )?;
+    if verified_nonempty > 0 {
+        verify_or_reconcile_remount(&conn, &root, &recorded_identity)?;
+    } else {
+        conn.execute("UPDATE job SET identity=?", [&current])?;
+        SqliteAuditLogger(&conn).record(
+            "remount-confirmed",
+            &format!(
+                "user confirmed remounted destination; mount ID updated from {recorded_identity} to {current}"
+            ),
+        )?;
+    }
+    crate::reporting::status(job)
+}
+
 impl Target {
     pub(crate) fn open(conn: &Connection) -> Result<Self> {
         let (root, identity, ready): (String, String, bool) =
@@ -174,9 +264,10 @@ impl Target {
             }
             Err(e) => return Err(e).context("destination directory is busy or inaccessible"),
         };
+        let active_identity = verify_or_reconcile_remount(conn, &root, &identity)?;
         let target = Self {
             root,
-            identity,
+            identity: active_identity,
             _handle: handle,
             directory_locked,
             used_posix_sync: AtomicBool::new(false),

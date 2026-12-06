@@ -227,6 +227,11 @@ export const api = {
       ? tauriInvoke<{ cancel_requested: boolean }>("cmd_cancel", { job })
       : webFetch<{ cancel_requested: boolean }>("/api/cancel", token, "POST", { job }),
 
+  rebindDestination: (token: string, job: string) =>
+    isTauriDesktop()
+      ? tauriInvoke<JobStatusEnvelope>("cmd_rebind_destination", { job })
+      : webFetch<JobStatusEnvelope>("/api/rebind", token, "POST", { job }),
+
   verify: (token: string, job: string) =>
     isTauriDesktop()
       ? tauriInvoke<JobStatusEnvelope>("cmd_verify", { job })

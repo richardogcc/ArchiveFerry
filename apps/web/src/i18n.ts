@@ -147,6 +147,9 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     histConfirmYes: "Sí, borrar",
     histConfirmNo: "No",
     histDeletedMsg: "Registro eliminado del historial (tus fotos no se han tocado).",
+    rebindHint: "Si apagaste y volviste a montar tu NAS o disco externo en la misma carpeta, confirma la reconexión para continuar:",
+    rebindBtn: "Reconectar disco / NAS",
+    rebindOk: "Destino reconectado correctamente. Ya puedes continuar o verificar.",
 
     // Advanced
     advTitle: "Herramientas avanzadas y diagnóstico",
@@ -301,6 +304,9 @@ export const STRINGS: Record<Lang, Record<string, string>> = {
     histConfirmYes: "Yes, delete",
     histConfirmNo: "No",
     histDeletedMsg: "History record deleted (your photos were not touched).",
+    rebindHint: "If your NAS or external drive was turned off and remounted at the same folder, confirm the reconnect to continue:",
+    rebindBtn: "Reconnect NAS / drive",
+    rebindOk: "Destination reconnected safely. You can now resume or verify.",
 
     advTitle: "Advanced tools & diagnostics",
     advDoctorTitle: "System & optional tool status",

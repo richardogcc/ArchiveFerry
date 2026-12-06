@@ -602,6 +602,17 @@ fn cmd_cancel(state: tauri::State<'_, DesktopState>, job: String) -> Value {
 }
 
 #[tauri::command]
+async fn cmd_rebind_destination(job: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&job);
+        let status = engine::rebind_destination(&path).map_err(err_str)?;
+        Ok(json!({ "job": path.to_string_lossy(), "status": status }))
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command]
 async fn cmd_verify(job: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = PathBuf::from(&job);
@@ -741,6 +752,7 @@ fn main() {
             cmd_status,
             cmd_migrate,
             cmd_cancel,
+            cmd_rebind_destination,
             cmd_verify,
             cmd_conflicts,
             cmd_resolve,
