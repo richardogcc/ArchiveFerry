@@ -316,6 +316,17 @@ button:disabled {
   cursor: not-allowed;
 }
 
+.drop-hint {
+  border: 1.5px dashed var(--border);
+  border-radius: 12px;
+  padding: 0.7rem 0.95rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+  background: var(--surface-soft);
+  margin-top: 0.85rem;
+  text-align: center;
+}
+
 /* Source chips */
 .chip-list {
   display: flex;

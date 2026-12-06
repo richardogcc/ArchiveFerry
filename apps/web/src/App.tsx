@@ -51,6 +51,10 @@ function phaseLabel(phase: string | undefined, t: Record<string, string>): strin
       return t.phasePreflight;
     case "copying-and-verifying":
       return t.phaseCopying;
+    case "verifying":
+      return t.phaseVerifying;
+    case "restoring-metadata":
+      return t.phaseRestoring;
     case "completed":
       return t.phaseCompleted;
     default:
@@ -80,8 +84,9 @@ function LiveProgressPanel({
     }
   }, [logs.length]);
 
-  const bytesDone = progress?.bytes_done ?? 0;
+  const rawBytesDone = progress?.bytes_done ?? 0;
   const bytesTotal = progress?.bytes_total ?? 0;
+  const bytesDone = bytesTotal > 0 ? Math.min(rawBytesDone, bytesTotal) : rawBytesDone;
   const speed = progress?.bytes_per_sec ?? 0;
 
   return (
@@ -203,6 +208,16 @@ export function App() {
   const [consolidateExact, setConsolidateExact] = useState(false);
   const [quarantineErrors, setQuarantineErrors] = useState(true);
   const [continueOnError, setContinueOnError] = useState(false);
+  const [fastPreflight, setFastPreflight] = useState(true);
+  const [maxBandwidthMbps, setMaxBandwidthMbps] = useState<string>("");
+
+  // Optional push targets (Step 5)
+  const [immichUrl, setImmichUrl] = useState("");
+  const [immichKey, setImmichKey] = useState("");
+  const [immichAlbums, setImmichAlbums] = useState(true);
+  const [sftpHost, setSftpHost] = useState("");
+  const [sftpPort, setSftpPort] = useState("22");
+  const [sftpDir, setSftpDir] = useState("");
 
   // Live job state
   const [busy, setBusy] = useState(false);
@@ -241,11 +256,13 @@ export function App() {
     void loadEnvironment(token);
   }, [token]);
 
-  // Live polling while either planning (`plan`) or copying (`migrate`) is actively running
+  // Live polling while any background job (`plan`, `migrate`, `verify`, `restore-batch`) is running
   const activeTask = statusEnv?.active_task ?? null;
   const isRunning = activeTask?.state === "running";
   const isPlanning = isRunning && activeTask?.operation === "plan";
   const isMigrating = isRunning && activeTask?.operation === "migrate";
+  const isPostRunning =
+    isRunning && (activeTask?.operation === "verify" || activeTask?.operation === "restore-batch");
 
   useEffect(() => {
     if (!isRunning || !job) return;
@@ -293,6 +310,45 @@ export function App() {
               text: userCancelled ? t.pauseSafeNote : errText
             });
           }
+        } else if (task.operation === "verify") {
+          if (task.state === "completed") {
+            setNotice({
+              kind: "ok",
+              text:
+                lang === "es"
+                  ? "Comprobación SHA-256 superada: todos los archivos coinciden."
+                  : "SHA-256 check passed: every file matches."
+            });
+            void loadEnvironment(token);
+          } else if (task.state === "error") {
+            const errText = task.error ?? "Verification failed.";
+            const userCancelled = errText.toLowerCase().includes("cancelled by user");
+            setNotice({
+              kind: userCancelled ? "warn" : "err",
+              text: userCancelled ? t.cancelledMsg : errText
+            });
+          }
+        } else if (task.operation === "restore-batch") {
+          if (task.state === "completed") {
+            const res = task.result ?? {};
+            const emb = Number(res.restored_embedded ?? 0);
+            const xmp = Number(res.exported_xmp_fallback ?? 0);
+            setNotice({
+              kind: "ok",
+              text:
+                lang === "es"
+                  ? `Metadatos restaurados: ${emb} en copias Derivatives/ y ${xmp} como archivos XMP en Sidecars/.`
+                  : `Metadata restored: ${emb} in Derivatives/ and ${xmp} as XMP sidecars.`
+            });
+            void loadEnvironment(token);
+          } else if (task.state === "error") {
+            const errText = task.error ?? "Metadata restore stopped.";
+            const userCancelled = errText.toLowerCase().includes("cancelled by user");
+            setNotice({
+              kind: userCancelled ? "warn" : "err",
+              text: userCancelled ? t.cancelledMsg : errText
+            });
+          }
         }
       } catch {
         // transient poll error ignored
@@ -304,6 +360,27 @@ export function App() {
       clearInterval(timer);
     };
   }, [isRunning, job, token]);
+
+  // Native Desktop Drag & Drop listener (auto-expands archive folders in Step 1)
+  useEffect(() => {
+    if (!desktop) return;
+    const onDrop = (ev: Event) => {
+      const detail = (ev as CustomEvent<string[]>).detail;
+      if (!Array.isArray(detail) || detail.length === 0) return;
+      if (view !== "wizard" || step !== 1) return;
+      void (async () => {
+        for (const p of detail) {
+          if (sourceKind === "apple-photos") {
+            addInputs([p]);
+          } else {
+            await addSourcePathWithAutoExpand(p);
+          }
+        }
+      })();
+    };
+    window.addEventListener("af-file-drop", onDrop);
+    return () => window.removeEventListener("af-file-drop", onDrop);
+  }, [desktop, view, step, sourceKind, token, lang]);
 
   const saveToken = (v: string) => {
     setToken(v);
@@ -457,8 +534,15 @@ export function App() {
   };
 
   const handleStartMigration = async () => {
+    const bw = maxBandwidthMbps.trim() ? Number(maxBandwidthMbps) : null;
     const res = await runAction(() =>
-      api.migrate(token, { job, profile, continue_on_error: continueOnError })
+      api.migrate(token, {
+        job,
+        profile,
+        continue_on_error: continueOnError,
+        max_bandwidth_mbps: bw && bw > 0 ? bw : null,
+        fast_preflight: fastPreflight
+      })
     );
     if (res) {
       setStep(4);
@@ -505,17 +589,13 @@ export function App() {
   };
 
   const handleVerify = async (targetJob = job) => {
-    if (targetJob && targetJob !== job) setJob(targetJob);
-    const res = await runAction(
-      () => api.verify(token, targetJob),
-      lang === "es"
-        ? "Comprobación SHA-256 superada: todos los archivos coinciden."
-        : "SHA-256 check passed: every file matches."
-    );
-    if (res && targetJob === job) {
-      setStatusEnv(res);
+    if (!targetJob) return;
+    if (targetJob !== job) setJob(targetJob);
+    const res = await runAction(() => api.verify(token, targetJob));
+    if (res) {
+      const st = await api.status(token, targetJob);
+      setStatusEnv(st);
     }
-    void loadEnvironment(token);
   };
 
   const handleOpenJobFromHistory = async (entry: JobStatusEnvelope) => {
@@ -552,17 +632,52 @@ export function App() {
   const handleRestoreBatch = async () => {
     const res = await runAction(() => api.restoreBatch(token, job));
     if (res) {
-      const emb = Number(res.restored_embedded ?? 0);
-      const xmp = Number(res.exported_xmp_fallback ?? 0);
+      const st = await api.status(token, job);
+      setStatusEnv(st);
+    }
+  };
+
+  const handlePushImmich = async () => {
+    if (!immichUrl.trim() || !immichKey.trim()) return;
+    const res = await runAction(() =>
+      api.pushImmich(token, {
+        job,
+        url: immichUrl.trim(),
+        api_key: immichKey.trim(),
+        create_albums: immichAlbums
+      })
+    );
+    if (res) {
+      setImmichKey("");
       setNotice({
         kind: "ok",
         text:
           lang === "es"
-            ? `Metadatos restaurados: ${emb} en copias Derivatives/ y ${xmp} como archivos XMP en Sidecars/.`
-            : `Metadata restored: ${emb} in Derivatives/ and ${xmp} as XMP sidecars.`
+            ? `Subida a Immich completada: ${res.uploaded ?? 0} subidos, ${res.duplicates ?? 0} ya existentes.`
+            : `Immich upload complete: ${res.uploaded ?? 0} uploaded, ${res.duplicates ?? 0} duplicates.`
       });
-      const st = await api.status(token, job);
-      setStatusEnv(st);
+    }
+  };
+
+  const handlePushSftp = async () => {
+    if (!sftpHost.trim() || !sftpDir.trim()) return;
+    const portNum = Math.max(1, Math.min(65535, Number(sftpPort) || 22));
+    const res = await runAction(() =>
+      api.pushSftp(token, {
+        job,
+        host: sftpHost.trim(),
+        port: portNum,
+        remote_dir: sftpDir.trim()
+      })
+    );
+    if (res) {
+      setNotice({
+        kind: "ok",
+        text:
+          lang === "es"
+            ? `Envío por SFTP completado (${res.transferred ?? 0} archivos).`
+            : `SFTP push complete (${res.transferred ?? 0} files).`
+      });
     }
   };
 
@@ -604,11 +719,21 @@ export function App() {
   const counts = statusEnv?.status?.counts;
   const liveProgress = activeTask?.progress;
   const pct = (() => {
-    if (liveProgress && liveProgress.bytes_total > 0) {
-      return Math.min(100, Math.round((liveProgress.bytes_done / liveProgress.bytes_total) * 100));
+    if (liveProgress) {
+      const filesIncomplete =
+        liveProgress.files_total > 0 && liveProgress.files_done < liveProgress.files_total;
+      let raw = 0;
+      if (liveProgress.bytes_total > 0) {
+        raw = Math.round((liveProgress.bytes_done / liveProgress.bytes_total) * 100);
+      } else if (liveProgress.files_total > 0) {
+        raw = Math.round((liveProgress.files_done / liveProgress.files_total) * 100);
+      }
+      const clamped = Math.max(0, Math.min(100, raw));
+      return filesIncomplete ? Math.min(99, clamped) : clamped;
     }
     if (counts && counts.planned_files > 0) {
-      return Math.min(100, Math.round((counts.verified_files / counts.planned_files) * 100));
+      const raw = Math.round((counts.verified_files / counts.planned_files) * 100);
+      return counts.verified_files < counts.planned_files ? Math.min(99, raw) : Math.min(100, raw);
     }
     return 0;
   })();
@@ -790,6 +915,8 @@ export function App() {
                   )}
                 </div>
 
+                {desktop && <div className="drop-hint">⬇️ {t.dropHint}</div>}
+
                 <div className="chip-list">
                   {inputs.length === 0 ? (
                     <div className="banner warn" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
@@ -966,6 +1093,26 @@ export function App() {
                         <option value="performance">{t.profFast}</option>
                       </select>
                     </label>
+                    <label className="field">
+                      <span>{t.bandwidthLabel}</span>
+                      <select
+                        value={maxBandwidthMbps}
+                        onChange={(e) => setMaxBandwidthMbps(e.target.value)}
+                      >
+                        <option value="">{t.bwUnlimited}</option>
+                        <option value="20">20 MB/s</option>
+                        <option value="50">50 MB/s</option>
+                        <option value="100">100 MB/s</option>
+                      </select>
+                    </label>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={fastPreflight}
+                        onChange={(e) => setFastPreflight(e.target.checked)}
+                      />
+                      <span>{t.optFastPreflight}</span>
+                    </label>
                     <label className="check">
                       <input
                         type="checkbox"
@@ -1060,6 +1207,38 @@ export function App() {
                   </div>
                 </div>
 
+                {(counts.photos !== undefined ||
+                  counts.videos !== undefined ||
+                  counts.albums !== undefined ||
+                  (counts.quarantined_entries ?? 0) > 0) && (
+                  <div className="stat-grid">
+                    <div className="stat">
+                      <div className="s-label">📷 {t.statPhotos}</div>
+                      <div className="s-val" style={{ fontSize: "1.15rem" }}>
+                        {counts.photos ?? 0}
+                      </div>
+                    </div>
+                    <div className="stat">
+                      <div className="s-label">🎬 {t.statVideos}</div>
+                      <div className="s-val" style={{ fontSize: "1.15rem" }}>
+                        {counts.videos ?? 0}
+                      </div>
+                    </div>
+                    <div className="stat">
+                      <div className="s-label">📚 {t.statAlbums}</div>
+                      <div className="s-val" style={{ fontSize: "1.15rem" }}>
+                        {counts.albums ?? 0}
+                      </div>
+                    </div>
+                    <div className="stat">
+                      <div className="s-label">🛡️ {t.statQuarantine}</div>
+                      <div className="s-val" style={{ fontSize: "1.15rem" }}>
+                        {counts.quarantined_entries ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {statusEnv?.status?.space_sufficient === false ? (
                   <div className="banner err">⚠️ {t.spaceLow}</div>
                 ) : (
@@ -1076,7 +1255,15 @@ export function App() {
                       <div key={c.sidecar_id} className="chip" style={{ marginBottom: "0.5rem" }}>
                         <div className="chip-meta">
                           <span className="chip-name">{baseName(c.path)}</span>
-                          {c.title && <span className="chip-path">JSON: {c.title}</span>}
+                          {(c.title || c.capture_epoch_utc) && (
+                            <span className="chip-path">
+                              {c.title ? `JSON: ${c.title}` : ""}
+                              {c.title && c.capture_epoch_utc ? " · " : ""}
+                              {c.capture_epoch_utc
+                                ? new Date(c.capture_epoch_utc * 1000).toISOString().slice(0, 10)
+                                : ""}
+                            </span>
+                          )}
                           <div className="row" style={{ marginTop: "0.4rem" }}>
                             {c.candidates.map((cand) => (
                               <button
@@ -1084,7 +1271,7 @@ export function App() {
                                 disabled={busy}
                                 onClick={() => handleResolveConflict(c.sidecar_id, cand.media_id)}
                               >
-                                {t.assignBtn} {baseName(cand.path)}
+                                {t.assignBtn} {baseName(cand.path)} ({formatBytes(cand.bytes)})
                               </button>
                             ))}
                           </div>
@@ -1187,13 +1374,34 @@ export function App() {
                   </div>
                 )}
 
+                {isPostRunning && (
+                  <div style={{ marginBottom: "1.15rem" }}>
+                    <LiveProgressPanel
+                      progress={liveProgress}
+                      pct={pct}
+                      indeterminate={(liveProgress?.bytes_total ?? 0) === 0}
+                      filesLabel={
+                        liveProgress && liveProgress.files_total > 0
+                          ? `${liveProgress.files_done} / ${liveProgress.files_total}`
+                          : String(liveProgress?.files_done ?? 0)
+                      }
+                      t={t}
+                    />
+                    <div style={{ marginTop: "0.65rem" }}>
+                      <button className="danger" disabled={busy} onClick={handlePause}>
+                        ⏹ {t.cancelTaskBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="action-grid">
                   <div className="action-card">
                     <div>
                       <h3>🗓️ {t.actionRestoreTitle}</h3>
                       <p>{t.actionRestoreDesc}</p>
                     </div>
-                    <button disabled={busy} onClick={handleRestoreBatch}>
+                    <button disabled={busy || isPostRunning} onClick={handleRestoreBatch}>
                       {t.actionRestoreBtn}
                     </button>
                   </div>
@@ -1203,7 +1411,7 @@ export function App() {
                       <h3>📚 {t.actionAlbumsTitle}</h3>
                       <p>{t.actionAlbumsDesc}</p>
                     </div>
-                    <button disabled={busy} onClick={handleExportAlbums}>
+                    <button disabled={busy || isPostRunning} onClick={handleExportAlbums}>
                       {t.actionAlbumsBtn}
                     </button>
                   </div>
@@ -1213,7 +1421,7 @@ export function App() {
                       <h3>📄 {t.actionReportTitle}</h3>
                       <p>{t.actionReportDesc}</p>
                     </div>
-                    <button disabled={busy} onClick={handleDownloadHtmlReport}>
+                    <button disabled={busy || isPostRunning} onClick={handleDownloadHtmlReport}>
                       {t.actionReportBtn}
                     </button>
                   </div>
@@ -1223,11 +1431,93 @@ export function App() {
                       <h3>🔍 {t.actionDedupTitle}</h3>
                       <p>{t.actionDedupDesc}</p>
                     </div>
-                    <button disabled={busy} onClick={handleDedupSummary}>
+                    <button disabled={busy || isPostRunning} onClick={handleDedupSummary}>
                       {t.actionDedupBtn}
                     </button>
                   </div>
                 </div>
+
+                <details className="helper">
+                  <summary>☁️ {t.immichTitle}</summary>
+                  <p style={{ margin: "0.5rem 0 0.75rem", color: "var(--muted)" }}>
+                    {t.immichDesc}
+                  </p>
+                  <label className="field">
+                    <span>{t.immichUrlLabel}</span>
+                    <input
+                      type="text"
+                      value={immichUrl}
+                      onChange={(e) => setImmichUrl(e.target.value)}
+                      placeholder="http://192.168.1.50:2283"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>{t.immichKeyLabel}</span>
+                    <input
+                      type="password"
+                      value={immichKey}
+                      onChange={(e) => setImmichKey(e.target.value)}
+                      placeholder="••••••••••••"
+                    />
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={immichAlbums}
+                      onChange={(e) => setImmichAlbums(e.target.checked)}
+                    />
+                    <span>{t.immichAlbumsCheck}</span>
+                  </label>
+                  <button
+                    className="primary"
+                    disabled={busy || isPostRunning || !immichUrl.trim() || !immichKey.trim()}
+                    onClick={() => void handlePushImmich()}
+                  >
+                    {t.immichBtn}
+                  </button>
+                </details>
+
+                <details className="helper">
+                  <summary>🔐 {t.sftpTitle}</summary>
+                  <p style={{ margin: "0.5rem 0 0.75rem", color: "var(--muted)" }}>
+                    {t.sftpDesc}
+                  </p>
+                  <div className="row">
+                    <label className="field" style={{ flex: 2 }}>
+                      <span>{t.sftpHostLabel}</span>
+                      <input
+                        type="text"
+                        value={sftpHost}
+                        onChange={(e) => setSftpHost(e.target.value)}
+                        placeholder="user@nas.local"
+                      />
+                    </label>
+                    <label className="field" style={{ flex: 1 }}>
+                      <span>{t.sftpPortLabel}</span>
+                      <input
+                        type="text"
+                        value={sftpPort}
+                        onChange={(e) => setSftpPort(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <label className="field">
+                    <span>{t.sftpDirLabel}</span>
+                    <input
+                      type="text"
+                      value={sftpDir}
+                      onChange={(e) => setSftpDir(e.target.value)}
+                      placeholder="/volume1/Photos/ArchiveFerry"
+                    />
+                  </label>
+                  <button
+                    className="primary"
+                    disabled={busy || isPostRunning || !sftpHost.trim() || !sftpDir.trim()}
+                    onClick={() => void handlePushSftp()}
+                  >
+                    {t.sftpBtn}
+                  </button>
+                </details>
 
                 {dedupSummary && (
                   <div className="banner ok">
@@ -1264,6 +1554,26 @@ export function App() {
             <p className="card-sub" style={{ marginBottom: "1rem" }}>
               🔒 {t.histNote}
             </p>
+            {isPostRunning && (
+              <div style={{ marginBottom: "1rem" }}>
+                <LiveProgressPanel
+                  progress={liveProgress}
+                  pct={pct}
+                  indeterminate={(liveProgress?.bytes_total ?? 0) === 0}
+                  filesLabel={
+                    liveProgress && liveProgress.files_total > 0
+                      ? `${liveProgress.files_done} / ${liveProgress.files_total}`
+                      : String(liveProgress?.files_done ?? 0)
+                  }
+                  t={t}
+                />
+                <div style={{ marginTop: "0.65rem" }}>
+                  <button className="danger" disabled={busy} onClick={handlePause}>
+                    ⏹ {t.cancelTaskBtn}
+                  </button>
+                </div>
+              </div>
+            )}
             {history.length === 0 ? (
               <p className="card-sub">{t.histEmpty}</p>
             ) : (

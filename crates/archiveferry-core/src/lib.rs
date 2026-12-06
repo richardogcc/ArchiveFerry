@@ -26,13 +26,13 @@ pub use reconcile::LayoutTemplate;
 mod reporting;
 pub use reporting::{ReportFormat, audit, report, report_with_options, status};
 mod restore;
-pub use restore::{export_xmp, restore_batch, restore_date};
+pub use restore::{export_xmp, restore_batch, restore_batch_with_progress, restore_date};
 mod source;
 pub use source::expand_archive_directory;
 mod transfer;
 pub use transfer::{
     ExecutionProfile, MigrateOptions, migrate, migrate_with_config, migrate_with_options,
-    migrate_with_profile, rebind_destination, verify, verify_with_workers,
+    migrate_with_profile, rebind_destination, verify, verify_with_progress, verify_with_workers,
 };
 
 use crate::{

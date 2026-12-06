@@ -27,7 +27,11 @@ pub fn status(job: &Path) -> Result<Value> {
                 count(*) FILTER(WHERE state='failed'),
                 count(*) FILTER(WHERE kind='sidecar' AND media_id IS NULL),
                 count(*) FILTER(WHERE kind IN ('photo','video') AND size=0),
-                count(*) FILTER(WHERE state='quarantine')
+                count(*) FILTER(WHERE state='quarantine'),
+                count(*) FILTER(WHERE kind='photo'),
+                count(*) FILTER(WHERE kind='video'),
+                count(*) FILTER(WHERE kind='album'),
+                count(*) FILTER(WHERE kind='sidecar')
          FROM entries",
         [],
         |r| {
@@ -39,7 +43,11 @@ pub fn status(job: &Path) -> Result<Value> {
                 "failed_files": r.get::<_, i64>(4)?,
                 "unresolved_sidecars": r.get::<_, i64>(5)?,
                 "zero_byte_media": r.get::<_, i64>(6)?,
-                "quarantined_entries": r.get::<_, i64>(7)?
+                "quarantined_entries": r.get::<_, i64>(7)?,
+                "photos": r.get::<_, i64>(8)?,
+                "videos": r.get::<_, i64>(9)?,
+                "albums": r.get::<_, i64>(10)?,
+                "sidecars": r.get::<_, i64>(11)?
             }))
         },
     )?;

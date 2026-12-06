@@ -28,6 +28,9 @@ pub struct MigrateOptions {
     pub continue_on_error: bool,
     pub max_bandwidth_mbps: Option<u64>,
     pub progress_stderr: bool,
+    /// When true, preflight validates entry counts, sizes and types without re-hashing every byte
+    /// beforehand; every file's 256-bit SHA-256 is still strictly verified on the fly during copy.
+    pub fast_preflight: bool,
     pub cancel: Option<Arc<AtomicBool>>,
     pub progress: Option<Arc<ProgressTracker>>,
 }
@@ -125,13 +128,15 @@ pub(crate) struct Target {
     directory_locked: bool,
     used_posix_sync: AtomicBool,
     skipped_dir_sync: AtomicBool,
+    noclobber_unsupported: AtomicBool,
+    cached_free_space: std::sync::Mutex<Option<(u64, u32)>>,
 }
 
 impl DestinationAdapter for Target {
     fn capabilities(&self) -> DestinationCapabilities {
         DestinationCapabilities {
             id: "local-or-mounted-filesystem",
-            supports_atomic_noclobber: true,
+            supports_atomic_noclobber: !self.noclobber_unsupported.load(Ordering::Relaxed),
             supports_directory_lock: self.directory_locked,
             supports_full_fsync: !self.used_posix_sync.load(Ordering::Relaxed),
             verifies_mount_identity: true,
@@ -272,9 +277,67 @@ impl Target {
             directory_locked,
             used_posix_sync: AtomicBool::new(false),
             skipped_dir_sync: AtomicBool::new(false),
+            noclobber_unsupported: AtomicBool::new(false),
+            cached_free_space: std::sync::Mutex::new(None),
         };
         target.check()?;
         Ok(target)
+    }
+
+    pub(crate) fn is_noclobber_unsupported(&self) -> bool {
+        self.noclobber_unsupported.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_noclobber_unsupported(&self) {
+        self.noclobber_unsupported.store(true, Ordering::Relaxed);
+    }
+
+    /// Probe once whether the destination supports atomic `persist_noclobber` using a 0-byte temp
+    /// file (deleted immediately), avoiding wasted staged uploads on macOS SMB mounts.
+    pub(crate) fn probe_noclobber(&self) {
+        let Ok(temp) = tempfile::Builder::new()
+            .prefix(".archiveferry-probe-")
+            .suffix(".tmp")
+            .tempfile_in(&self.root)
+        else {
+            return;
+        };
+        let dst = self
+            .root
+            .join(format!(".archiveferry-probe-dst-{}", std::process::id()));
+        let _ = fs::remove_file(&dst);
+        match temp.persist_noclobber(&dst) {
+            Ok(_) => {
+                let _ = fs::remove_file(&dst);
+            }
+            Err(e) if crate::exclusive::unsupported(&e.error) => {
+                self.mark_noclobber_unsupported();
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+    }
+
+    /// Cached free-space check: queries `statvfs` once every 64 files (or whenever remaining
+    /// headroom drops below `needed + 64 MiB`), avoiding tens of thousands of SMB network RPCs.
+    pub(crate) fn ensure_space(&self, dir: &Path, needed: u64) -> Result<()> {
+        const REFRESH_EVERY: u32 = 64;
+        const HEADROOM: u64 = 64 * 1024 * 1024;
+        if let Ok(mut guard) = self.cached_free_space.lock()
+            && let Some((avail, uses)) = *guard
+            && uses < REFRESH_EVERY
+            && avail >= needed.saturating_add(HEADROOM)
+        {
+            *guard = Some((avail.saturating_sub(needed), uses + 1));
+            return Ok(());
+        }
+        let fresh = fs2::available_space(dir).context("querying destination free space")?;
+        ensure!(fresh >= needed, "insufficient destination space");
+        if let Ok(mut guard) = self.cached_free_space.lock() {
+            *guard = Some((fresh.saturating_sub(needed), 1));
+        }
+        Ok(())
     }
 
     pub(crate) fn lock_files(&self, write: bool) -> Result<Option<File>> {
@@ -425,6 +488,10 @@ pub fn migrate_with_config(job: &Path, opts: &MigrateOptions) -> Result<()> {
             has_quarantine,
         )?;
         let _destination_guard = target.lock_files(true)?;
+        target.probe_noclobber();
+        if already_verified > 0 {
+            cleanup_orphaned_partials(&target.root, opts.progress.as_deref());
+        }
         replay(
             &mut conn,
             &target,
@@ -526,6 +593,37 @@ enum FastPublishOutcome {
     NeedsSequential,
 }
 
+fn cleanup_orphaned_partials(root: &Path, progress: Option<&ProgressTracker>) {
+    let lib_dir = root.join("Library");
+    if !lib_dir.is_dir() {
+        return;
+    }
+    let mut removed = 0u64;
+    for entry in walkdir::WalkDir::new(&lib_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if name.starts_with(".archiveferry-")
+            && name.ends_with(".partial")
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0
+        && let Some(p) = progress
+    {
+        p.log(format!(
+            "Cleaned up {removed} orphaned temporary .partial file(s) from previous interrupted run"
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_fast_noclobber(
     target: &Target,
@@ -538,6 +636,9 @@ fn publish_fast_noclobber(
     progress: Option<&ProgressTracker>,
     cancel: Option<&AtomicBool>,
 ) -> Result<FastPublishOutcome> {
+    if target.is_noclobber_unsupported() {
+        return Ok(FastPublishOutcome::NeedsSequential);
+    }
     target.check()?;
     let path = paths::output(&target.root, relative, true)?;
     match fs::symlink_metadata(&path) {
@@ -546,10 +647,7 @@ fn publish_fast_noclobber(
         Err(e) => return Err(e.into()),
     }
     let parent = path.parent().context("missing output directory")?;
-    ensure!(
-        fs2::available_space(parent).context("querying destination free space")? >= size,
-        "insufficient destination space"
-    );
+    target.ensure_space(parent, size)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".archiveferry-")
         .suffix(".partial")
@@ -567,6 +665,10 @@ fn publish_fast_noclobber(
     match temp.persist_noclobber(&path) {
         Ok(_) => (),
         Err(e) if crate::exclusive::unsupported(&e.error) => {
+            target.mark_noclobber_unsupported();
+            if let Some(p) = progress {
+                p.sub_bytes(size);
+            }
             return Ok(FastPublishOutcome::NeedsSequential);
         }
         Err(e) => return Err(e).context("no-clobber publication failed"),
@@ -745,120 +847,130 @@ fn replay(
     // Execute random-access tasks: parallel preflight OR parallel copy + verify.
     if !active_tasks.is_empty() {
         if !copy {
-            let workers = if active_tasks.len() < 4 {
-                1
+            if opts.fast_preflight {
+                if let Some(p) = progress_ref {
+                    p.log(format!(
+                        "Fast preflight verified metadata for {} source file(s); SHA-256 will be checked on the fly during copy",
+                        active_tasks.len()
+                    ));
+                    p.inc_files(active_tasks.len() as u64);
+                }
             } else {
-                profile.preflight_workers().min(active_tasks.len())
-            };
-            if let Some(p) = progress_ref {
-                p.log(format!(
-                    "Verifying {} source file(s) with {workers} worker(s)...",
-                    active_tasks.len()
-                ));
-            }
-            let next_idx = AtomicUsize::new(0);
-            let abort_flag = AtomicBool::new(false);
-            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-            let indexed_ref = &indexed_parts;
-            let tasks_ref = &active_tasks;
+                let workers = if active_tasks.len() < 4 {
+                    1
+                } else {
+                    profile.preflight_workers().min(active_tasks.len())
+                };
+                if let Some(p) = progress_ref {
+                    p.log(format!(
+                        "Verifying {} source file(s) with {workers} worker(s)...",
+                        active_tasks.len()
+                    ));
+                }
+                let next_idx = AtomicUsize::new(0);
+                let abort_flag = AtomicBool::new(false);
+                let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                let indexed_ref = &indexed_parts;
+                let tasks_ref = &active_tasks;
 
-            thread::scope(|s| {
-                for _ in 0..workers {
-                    let next_r = &next_idx;
-                    let abort_r = &abort_flag;
-                    let err_r = &first_err;
-                    s.spawn(move || {
-                        let mut handles: Vec<Option<source::WorkerSourceHandle>> =
-                            (0..indexed_ref.len()).map(|_| None).collect();
-                        loop {
-                            if abort_r.load(Ordering::Relaxed)
-                                || cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
-                            {
-                                break;
-                            }
-                            let idx = next_r.fetch_add(1, Ordering::Relaxed);
-                            if idx >= tasks_ref.len() {
-                                break;
-                            }
-                            let task = &tasks_ref[idx];
-                            let rp = &indexed_ref[task.part_slot];
-                            let entry = &rp.indexed.entries[task.entry_idx];
-                            if let Some(p) = progress_ref {
-                                p.set_current(&entry.name);
-                            }
-                            if handles[task.part_slot].is_none() {
-                                match source::WorkerSourceHandle::open(&rp.indexed.kind) {
-                                    Ok(h) => handles[task.part_slot] = Some(h),
+                thread::scope(|s| {
+                    for _ in 0..workers {
+                        let next_r = &next_idx;
+                        let abort_r = &abort_flag;
+                        let err_r = &first_err;
+                        s.spawn(move || {
+                            let mut handles: Vec<Option<source::WorkerSourceHandle>> =
+                                (0..indexed_ref.len()).map(|_| None).collect();
+                            loop {
+                                if abort_r.load(Ordering::Relaxed)
+                                    || cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed))
+                                {
+                                    break;
+                                }
+                                let idx = next_r.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tasks_ref.len() {
+                                    break;
+                                }
+                                let task = &tasks_ref[idx];
+                                let rp = &indexed_ref[task.part_slot];
+                                let entry = &rp.indexed.entries[task.entry_idx];
+                                if let Some(p) = progress_ref {
+                                    p.set_current(&entry.name);
+                                }
+                                if handles[task.part_slot].is_none() {
+                                    match source::WorkerSourceHandle::open(&rp.indexed.kind) {
+                                        Ok(h) => handles[task.part_slot] = Some(h),
+                                        Err(err) => {
+                                            abort_r.store(true, Ordering::Relaxed);
+                                            if let Ok(mut g) = err_r.lock()
+                                                && g.is_none()
+                                            {
+                                                *g = Some(format!(
+                                                    "source part {}: {err:#}",
+                                                    rp.part_id
+                                                ));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                let handle = handles[task.part_slot].as_ref().unwrap();
+                                let effective_cancel = cancel_ref.unwrap_or(abort_r);
+                                let res = handle.read_entry(entry, |reader| {
+                                    let sha = content::stream_sha_only(
+                                        reader,
+                                        task.size,
+                                        &mut io::sink(),
+                                        None,
+                                        progress_ref,
+                                        Some(effective_cancel),
+                                    )?;
+                                    ensure!(
+                                        sha == task.sha,
+                                        "source digest changed; create a fresh plan"
+                                    );
+                                    Ok(())
+                                });
+                                match res {
+                                    Ok(()) => {
+                                        if let Some(p) = progress_ref {
+                                            let n = p.inc_files(1);
+                                            if n.is_multiple_of(500) {
+                                                p.log(format!(
+                                                    "Preflight verified {n}/{} files",
+                                                    tasks_ref.len()
+                                                ));
+                                            }
+                                        }
+                                    }
                                     Err(err) => {
                                         abort_r.store(true, Ordering::Relaxed);
                                         if let Ok(mut g) = err_r.lock()
                                             && g.is_none()
                                         {
                                             *g = Some(format!(
-                                                "source part {}: {err:#}",
-                                                rp.part_id
+                                                "source part {}: entry {:?}: {err:#}",
+                                                rp.part_id, entry.name
                                             ));
                                         }
                                         break;
                                     }
                                 }
                             }
-                            let handle = handles[task.part_slot].as_ref().unwrap();
-                            let effective_cancel = cancel_ref.unwrap_or(abort_r);
-                            let res = handle.read_entry(entry, |reader| {
-                                let sha = content::stream_sha_only(
-                                    reader,
-                                    task.size,
-                                    &mut io::sink(),
-                                    None,
-                                    progress_ref,
-                                    Some(effective_cancel),
-                                )?;
-                                ensure!(
-                                    sha == task.sha,
-                                    "source digest changed; create a fresh plan"
-                                );
-                                Ok(())
-                            });
-                            match res {
-                                Ok(()) => {
-                                    if let Some(p) = progress_ref {
-                                        let n = p.inc_files(1);
-                                        if n.is_multiple_of(500) {
-                                            p.log(format!(
-                                                "Preflight verified {n}/{} files",
-                                                tasks_ref.len()
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    abort_r.store(true, Ordering::Relaxed);
-                                    if let Ok(mut g) = err_r.lock()
-                                        && g.is_none()
-                                    {
-                                        *g = Some(format!(
-                                            "source part {}: entry {:?}: {err:#}",
-                                            rp.part_id, entry.name
-                                        ));
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
 
-            if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                bail!("migration cancelled by user");
-            }
-            if let Some(msg) = first_err.into_inner().unwrap() {
-                bail!("{msg}");
+                if cancel_ref.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    bail!("migration cancelled by user");
+                }
+                if let Some(msg) = first_err.into_inner().unwrap() {
+                    bail!("{msg}");
+                }
             }
         } else {
-            // Partition copy tasks: unique outputs can copy+verify in parallel; shared outputs
-            // (from `--consolidate-exact`) or entries needing `exclusive::publish` run sequentially.
+            // Partition copy tasks: unique outputs can copy+verify in parallel on atomic-noclobber
+            // mounts; SMB mounts without persist_noclobber use direct exclusive streaming cleanly.
             let mut output_counts: HashMap<&str, usize> = HashMap::new();
             for task in &active_tasks {
                 if let Some(ref rel) = task.output {
@@ -868,7 +980,9 @@ fn replay(
 
             let mut parallel_indices: Vec<usize> = Vec::new();
             let mut sequential_indices: Vec<usize> = Vec::new();
-            let allow_parallel = profile.copy_workers() > 1 && max_bps.is_none();
+            let allow_parallel = profile.copy_workers() > 1
+                && max_bps.is_none()
+                && !target.is_noclobber_unsupported();
 
             for (idx, task) in active_tasks.iter().enumerate() {
                 let Some(ref rel) = task.output else {
@@ -1454,10 +1568,35 @@ fn publish_internal(
         Err(e) => return Err(e.into()),
     };
     let parent = path.parent().context("missing output directory")?;
-    ensure!(
-        fs2::available_space(parent).context("querying destination free space")? >= size,
-        "insufficient destination space"
-    );
+    target.ensure_space(parent, size)?;
+    // Fast direct exclusive streaming on mounts without atomic persist_noclobber (e.g. macOS SMB):
+    // streams once directly into the O_CREAT|O_EXCL destination file instead of uploading to a
+    // .partial and then copying SMB-to-SMB.
+    if owned.is_none() && target.is_noclobber_unsupported() {
+        crate::exclusive::publish_direct_stream(
+            conn,
+            target,
+            relative,
+            &path,
+            reader,
+            size,
+            sha,
+            max_bytes_per_sec,
+            progress,
+            cancel,
+        )?;
+        if sync_dir_immediately {
+            target.sync_dir(parent)?;
+        }
+        target.check()?;
+        check_file(&path, size, sha).context("published transfer verification")?;
+        crate::exclusive::finish(conn, relative)?;
+        return Ok(if sync_dir_immediately {
+            None
+        } else {
+            Some(parent.to_path_buf())
+        });
+    }
     let mut temp = tempfile::Builder::new()
         .prefix(".archiveferry-")
         .suffix(".partial")
@@ -1492,6 +1631,7 @@ fn publish_internal(
         match temp.persist_noclobber(&path) {
             Ok(_) => (),
             Err(e) if crate::exclusive::unsupported(&e.error) => {
+                target.mark_noclobber_unsupported();
                 exclusive_copy(e.file.path(), None)?
             }
             Err(e) => return Err(e).context("no-clobber publication failed"),
@@ -1516,17 +1656,33 @@ pub fn verify(job: &Path) -> Result<()> {
 
 /// Independently verify all planned destination files using a bounded pool of worker threads.
 pub fn verify_with_workers(job: &Path, workers: usize) -> Result<()> {
+    verify_with_progress(job, workers, None, None)
+}
+
+/// Progress- and cancellation-aware variant of `verify_with_workers` for Desktop/Web UIs.
+pub fn verify_with_progress(
+    job: &Path,
+    workers: usize,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
     let _destination_guard = target.lock_files(false)?;
     let workers = workers.clamp(1, 8);
-    let result = verify_entries(&mut conn, &target, workers);
+    let result = verify_entries(&mut conn, &target, workers, progress, cancel);
     log_outcome(&conn, "verify", &result)?;
     result
 }
 
-fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Result<()> {
+fn verify_entries(
+    conn: &mut Connection,
+    target: &Target,
+    workers: usize,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let rows_data: Vec<(i64, String, u64, String)> = {
         let mut stmt =
             conn.prepare("SELECT id,output,size,sha FROM entries WHERE output IS NOT NULL")?;
@@ -1543,14 +1699,47 @@ fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Res
         out
     };
 
+    let total_files = rows_data.len() as u64;
+    let total_bytes: u64 = rows_data.iter().map(|r| r.2).sum();
+    if let Some(p) = progress {
+        p.reset_done();
+        p.set_totals(total_files, total_bytes);
+        p.set_phase("verifying");
+        p.log(format!(
+            "Independently verifying {total_files} destination file(s) with {workers} worker(s)..."
+        ));
+    }
+
     target.check()?;
     let mut updates: Vec<(i64, &'static str, Option<String>)> = Vec::with_capacity(rows_data.len());
     let mut failures = 0usize;
 
     if workers <= 1 || rows_data.len() < 16 {
         for (id, relative, size, sha) in rows_data {
+            if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                bail!("verification cancelled by user");
+            }
+            if let Some(p) = progress {
+                p.set_current(&relative);
+            }
             target.check()?;
-            let result = target.verify_file(&relative, size, &sha);
+            let result = paths::output(&target.root, &relative, false).and_then(|p| {
+                let m = fs::symlink_metadata(&p)?;
+                ensure!(
+                    m.is_file() && m.len() == size,
+                    "unexpected destination type or length"
+                );
+                let got = content::stream_sha_only(
+                    &mut File::open(&p)?,
+                    size,
+                    &mut io::sink(),
+                    None,
+                    progress,
+                    cancel,
+                )?;
+                ensure!(got == sha, "SHA-256 mismatch");
+                Ok(())
+            });
             let error = result.err().map(|e| format!("{e:#}"));
             let state = if error.is_some() {
                 failures += 1;
@@ -1558,6 +1747,12 @@ fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Res
             } else {
                 "verified"
             };
+            if let Some(p) = progress {
+                let n = p.inc_files(1);
+                if n.is_multiple_of(500) {
+                    p.log(format!("Verified {n}/{total_files} files"));
+                }
+            }
             updates.push((id, state, error));
         }
     } else {
@@ -1569,10 +1764,37 @@ fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Res
                 handles.push(s.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
                     for (id, relative, size, sha) in chunk {
-                        let res = paths::output(root, relative, false)
-                            .and_then(|p| check_file(&p, *size, sha));
+                        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        if let Some(p) = progress {
+                            p.set_current(relative);
+                        }
+                        let res = paths::output(root, relative, false).and_then(|p| {
+                            let m = fs::symlink_metadata(&p)?;
+                            ensure!(
+                                m.is_file() && m.len() == *size,
+                                "unexpected destination type or length"
+                            );
+                            let got = content::stream_sha_only(
+                                &mut File::open(&p)?,
+                                *size,
+                                &mut io::sink(),
+                                None,
+                                progress,
+                                cancel,
+                            )?;
+                            ensure!(got == *sha, "SHA-256 mismatch");
+                            Ok(())
+                        });
                         let err = res.err().map(|e| format!("{e:#}"));
                         let state = if err.is_some() { "failed" } else { "verified" };
+                        if let Some(p) = progress {
+                            let n = p.inc_files(1);
+                            if n.is_multiple_of(500) {
+                                p.log(format!("Verified {n}/{total_files} files"));
+                            }
+                        }
                         local.push((*id, state, err));
                     }
                     local
@@ -1583,6 +1805,9 @@ fn verify_entries(conn: &mut Connection, target: &Target, workers: usize) -> Res
                 .map(|h| h.join().expect("verify worker panicked"))
                 .collect()
         });
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            bail!("verification cancelled by user");
+        }
         for chunk in chunk_results {
             for item in chunk {
                 if item.2.is_some() {

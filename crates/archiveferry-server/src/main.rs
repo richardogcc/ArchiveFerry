@@ -53,6 +53,7 @@ struct ActiveRun {
     operation: String,
     state: String,
     error: Option<String>,
+    result: Option<Value>,
     progress: Arc<engine::ProgressTracker>,
     cancel: Arc<AtomicBool>,
 }
@@ -63,6 +64,7 @@ impl ActiveRun {
             "operation": self.operation,
             "state": self.state,
             "error": self.error,
+            "result": self.result,
             "progress": self.progress.snapshot()
         })
     }
@@ -368,6 +370,7 @@ async fn post_plan(
                 operation: "plan".to_owned(),
                 state: "running".to_owned(),
                 error: None,
+                result: None,
                 progress: progress.clone(),
                 cancel: cancel.clone(),
             },
@@ -437,6 +440,8 @@ struct MigrateBody {
     continue_on_error: bool,
     #[serde(default)]
     max_bandwidth_mbps: Option<u64>,
+    #[serde(default)]
+    fast_preflight: Option<bool>,
 }
 
 async fn post_migrate(
@@ -473,6 +478,7 @@ async fn post_migrate(
                 operation: "migrate".to_owned(),
                 state: "running".to_owned(),
                 error: None,
+                result: None,
                 progress: progress.clone(),
                 cancel: cancel.clone(),
             },
@@ -485,8 +491,9 @@ async fn post_migrate(
         let opts = engine::MigrateOptions {
             profile,
             continue_on_error: body.continue_on_error,
-            max_bandwidth_mbps: body.max_bandwidth_mbps,
+            max_bandwidth_mbps: body.max_bandwidth_mbps.filter(|&v| v > 0),
             progress_stderr: false,
+            fast_preflight: body.fast_preflight.unwrap_or(true),
             cancel: Some(cancel),
             progress: Some(progress.clone()),
         };
@@ -587,16 +594,48 @@ async fn post_verify(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let res = tokio::task::spawn_blocking(move || -> Result<Value> {
-        engine::verify_with_workers(&job, 2)?;
-        Ok(json!({"job": job, "status": engine::status(&job)?}))
-    })
-    .await;
-    match res {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => api_err(e).into_response(),
-        Err(e) => api_err(e.into()).into_response(),
+    let progress = Arc::new(engine::ProgressTracker::new("verifying"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut runs = state.runs.lock().unwrap();
+        runs.insert(
+            job.clone(),
+            ActiveRun {
+                operation: "verify".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                result: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            },
+        );
     }
+    let state_bg = state.clone();
+    let job_bg = job.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = engine::verify_with_progress(&job_bg, 4, Some(&progress), Some(&cancel));
+        if let Ok(mut runs) = state_bg.runs.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match outcome {
+                Ok(()) => {
+                    run.state = "completed".to_owned();
+                    run.progress.set_phase("completed");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"job": job, "started": true})),
+    )
+        .into_response()
 }
 
 async fn get_conflicts(
@@ -777,7 +816,125 @@ async fn post_restore_batch(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let res = tokio::task::spawn_blocking(move || engine::restore_batch(&job, &[], false)).await;
+    let progress = Arc::new(engine::ProgressTracker::new("restoring-metadata"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut runs = state.runs.lock().unwrap();
+        runs.insert(
+            job.clone(),
+            ActiveRun {
+                operation: "restore-batch".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                result: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let state_bg = state.clone();
+    let job_bg = job.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = engine::restore_batch_with_progress(
+            &job_bg,
+            &[],
+            false,
+            Some(&progress),
+            Some(&cancel),
+        );
+        if let Ok(mut runs) = state_bg.runs.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match outcome {
+                Ok(val) => {
+                    run.state = "completed".to_owned();
+                    run.result = Some(val);
+                    run.progress.set_phase("completed");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"job": job, "started": true})),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImmichBody {
+    job: String,
+    url: String,
+    api_key: String,
+    #[serde(default)]
+    create_albums: bool,
+}
+
+async fn post_push_immich(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ImmichBody>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, true) {
+        return e.into_response();
+    }
+    let job = match state.confine_existing(&body.job) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        engine::adapters::immich::push_job_to_immich(
+            &job,
+            &body.url,
+            body.api_key,
+            body.create_albums,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => api_err(e).into_response(),
+        Err(e) => api_err(e.into()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SftpBody {
+    job: String,
+    host: String,
+    #[serde(default = "default_sftp_port")]
+    port: u16,
+    remote_dir: String,
+}
+
+fn default_sftp_port() -> u16 {
+    22
+}
+
+async fn post_push_sftp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SftpBody>,
+) -> Response {
+    if let Err(e) = state.authorize(&headers, true) {
+        return e.into_response();
+    }
+    let job = match state.confine_existing(&body.job) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let target =
+            engine::adapters::sftp::SftpTarget::new(&body.host, body.port, &body.remote_dir)?;
+        target.push_job(&job)
+    })
+    .await;
     match res {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => api_err(e).into_response(),
@@ -965,6 +1122,8 @@ fn build_router(state: AppState, static_dir: Option<&Path>) -> Router {
         .route("/api/dedup", get(get_dedup))
         .route("/api/export-albums", post(post_export_albums))
         .route("/api/restore-batch", post(post_restore_batch))
+        .route("/api/push-immich", post(post_push_immich))
+        .route("/api/push-sftp", post(post_push_sftp))
         .with_state(state);
 
     if let Some(dir) = static_dir {

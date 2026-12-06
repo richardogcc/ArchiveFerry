@@ -138,6 +138,9 @@ enum Command {
         /// Print periodic migration progress lines to stderr while keeping stdout pure JSON.
         #[arg(long)]
         progress: bool,
+        /// Validate entry sizes/counts before copying without re-hashing source twice (SHA-256 is still verified on the fly during copy).
+        #[arg(long)]
+        fast_preflight: bool,
     },
     /// Reread the destination. Source inputs can be offline.
     Verify {
@@ -540,6 +543,7 @@ fn run() -> Result<()> {
             continue_on_error,
             max_bandwidth_mbps,
             progress,
+            fast_preflight,
         } => {
             let prof = match profile {
                 Some(p) => p.into(),
@@ -553,6 +557,7 @@ fn run() -> Result<()> {
                 continue_on_error: continue_on_error || cfg.continue_on_error.unwrap_or(false),
                 max_bandwidth_mbps: max_bandwidth_mbps.or(cfg.max_bandwidth_mbps),
                 progress_stderr: progress,
+                fast_preflight,
                 cancel: None,
                 progress: None,
             };

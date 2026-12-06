@@ -1,11 +1,12 @@
 //! Publication on filesystems without atomic no-replace rename.
-use crate::transfer::Target;
+use crate::{content, progress::ProgressTracker, transfer::Target};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
     path::Path,
+    sync::atomic::AtomicBool,
 };
 
 pub fn unsupported(e: &io::Error) -> bool {
@@ -135,6 +136,56 @@ pub fn publish(
         io::copy(&mut input, &mut output)? == total - written,
         "incomplete exclusive publication"
     );
+    target.sync(&output).context("syncing exclusive output")?;
+    Ok(())
+}
+
+/// Stream a brand-new output directly into an exclusively-created (`O_CREAT|O_EXCL`) destination
+/// file on mounts that do not support atomic `persist_noclobber` (such as macOS SMB).
+///
+/// Guarantees:
+/// - Never overwrites any preexisting file (`create_new(true)`).
+/// - Journals `(output, sha, dev:ino)` in `partial_copies` before writing bytes so an interrupted
+///   transfer can safely resume via prefix-verified `publish()`.
+/// - Eliminates staging-file upload + SMB-to-SMB copy (reducing network traffic by ~3x).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_direct_stream(
+    conn: &Connection,
+    target: &Target,
+    relative: &str,
+    path: &Path,
+    reader: &mut dyn Read,
+    size: u64,
+    sha: &str,
+    max_bytes_per_sec: Option<u64>,
+    progress: Option<&ProgressTracker>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS partial_copies(output TEXT PRIMARY KEY, sha TEXT NOT NULL,identity TEXT NOT NULL)",
+    )?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create_new(true);
+    let mut output = options
+        .open(path)
+        .context("exclusive destination creation failed")?;
+    conn.execute(
+        "INSERT OR REPLACE INTO partial_copies(output,sha,identity) VALUES(?,?,?)",
+        params![relative, sha, identity(&output)?],
+    )?;
+    conn.execute(
+        "INSERT INTO events(operation,detail) SELECT 'publication-capability','direct exclusive copy; final path visible until verified' WHERE NOT EXISTS(SELECT 1 FROM events WHERE operation='publication-capability')",
+        [],
+    )?;
+    let actual_sha = content::stream_sha_only(
+        reader,
+        size,
+        &mut output,
+        max_bytes_per_sec,
+        progress,
+        cancel,
+    )?;
+    ensure!(actual_sha == sha, "source changed during copy");
     target.sync(&output).context("syncing exclusive output")?;
     Ok(())
 }

@@ -400,6 +400,17 @@ fn sanitize_tag_value(raw: &str) -> String {
 /// - RAW formats, unsupported containers and Motion Photos (trailing payload detected)
 ///   automatically receive normalized XMP sidecars under `Sidecars/` instead of embedded writes.
 pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) -> Result<Value> {
+    restore_batch_with_progress(job, media_ids, overwrite_existing, None, None)
+}
+
+/// Progress- and cancellation-aware variant of `restore_batch` for Desktop/Web UIs.
+pub fn restore_batch_with_progress(
+    job: &Path,
+    media_ids: &[i64],
+    overwrite_existing: bool,
+    progress: Option<&crate::progress::ProgressTracker>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Value> {
     let _guard = lock(job)?;
     let mut conn = db(job)?;
     let target = Target::open(&conn)?;
@@ -462,6 +473,19 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
     }
 
     ensure_schema_v3(job, &mut conn)?;
+    let total_candidates = candidates.len() as u64;
+    let total_bytes: u64 = candidates
+        .iter()
+        .map(|c| u64::try_from(c.size).unwrap_or(0))
+        .sum();
+    if let Some(p) = progress {
+        p.reset_done();
+        p.set_totals(total_candidates, total_bytes);
+        p.set_phase("restoring-metadata");
+        p.log(format!(
+            "Restoring metadata for {total_candidates} verified media file(s)..."
+        ));
+    }
     let mut session: Option<ExifToolSession> = None;
     let mut restored_embedded = 0usize;
     let mut exported_xmp_fallback = 0usize;
@@ -470,6 +494,13 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
     let mut results = Vec::new();
 
     for c in candidates {
+        if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            bail!("metadata restore cancelled by user");
+        }
+        if let Some(p) = progress {
+            p.set_current(&c.output);
+        }
+        let size_track = u64::try_from(c.size).unwrap_or(0);
         let evidence_path = paths::output(&target.root, &c.evidence_output, false)?;
         check_file(&evidence_path, c.evidence_size.try_into()?, &c.evidence_sha)?;
         let raw_json = read_limited(&evidence_path, 1024 * 1024)?;
@@ -510,6 +541,13 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
                 },
             )?;
             exported_xmp_fallback += 1;
+            if let Some(p) = progress {
+                let n = p.inc_files(1);
+                p.inc_bytes(size_track);
+                if n.is_multiple_of(100) {
+                    p.log(format!("Processed {n}/{total_candidates} media items"));
+                }
+            }
             results.push(json!({
                 "media_id": c.media_id,
                 "mode": "xmp-sidecar",
@@ -639,6 +677,10 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
 
         if assignments.is_empty() {
             skipped_up_to_date += 1;
+            if let Some(p) = progress {
+                p.inc_files(1);
+                p.inc_bytes(size_track);
+            }
             results.push(json!({
                 "media_id": c.media_id,
                 "mode": "skipped-already-present"
@@ -648,6 +690,11 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
 
         if let Err(err) = et.write_tags(&work_file, &assignments) {
             errors += 1;
+            if let Some(p) = progress {
+                p.inc_files(1);
+                p.inc_bytes(size_track);
+                p.log(format!("Error restoring {}: {err:#}", c.output));
+            }
             conn.execute(
                 "INSERT INTO events(operation,detail) VALUES('restore-error',?)",
                 [format!("media {}: {err:#}", c.media_id)],
@@ -672,6 +719,10 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
         }
         if !readback_ok {
             errors += 1;
+            if let Some(p) = progress {
+                p.inc_files(1);
+                p.inc_bytes(size_track);
+            }
             conn.execute(
                 "INSERT INTO events(operation,detail) VALUES('restore-error',?)",
                 [format!("media {}: ExifTool readback mismatch", c.media_id)],
@@ -739,6 +790,13 @@ pub fn restore_batch(job: &Path, media_ids: &[i64], overwrite_existing: bool) ->
             .to_string()],
         )?;
         restored_embedded += 1;
+        if let Some(p) = progress {
+            let n = p.inc_files(1);
+            p.inc_bytes(size_track);
+            if n.is_multiple_of(100) {
+                p.log(format!("Restored {n}/{total_candidates} media items"));
+            }
+        }
         results.push(json!({
             "media_id": c.media_id,
             "mode": "embedded-derivative",

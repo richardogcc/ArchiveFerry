@@ -17,6 +17,9 @@ desktop-check: web-build
 desktop: web-build
     cargo run --release --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
+bundle:
+    python3 scripts/bundle_desktop.py
+
 test:
     cargo test --workspace --locked
     cargo build --locked

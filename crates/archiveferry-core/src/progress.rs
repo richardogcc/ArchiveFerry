@@ -74,6 +74,14 @@ impl ProgressTracker {
         self.bytes_done.fetch_add(delta, Ordering::Relaxed) + delta
     }
 
+    pub fn sub_bytes(&self, delta: u64) {
+        let _ = self
+            .bytes_done
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
+    }
+
     pub fn log(&self, message: impl Into<String>) {
         if let Ok(mut logs) = self.logs.lock() {
             if logs.len() >= MAX_LOG_LINES {

@@ -19,10 +19,85 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+struct SleepGuard {
+    #[cfg(target_os = "macos")]
+    child: Option<std::process::Child>,
+}
+
+impl SleepGuard {
+    fn acquire() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = std::process::id().to_string();
+            let child = Command::new("caffeinate")
+                .args(["-i", "-w", &pid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+            Self { child }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut c) = self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn notify_os(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(180)
+                .collect::<String>()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send")
+            .args([title, body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (title, body);
+    }
+}
+
 struct ActiveRun {
     operation: String,
     state: String,
     error: Option<String>,
+    result: Option<Value>,
     progress: Arc<engine::ProgressTracker>,
     cancel: Arc<AtomicBool>,
 }
@@ -33,6 +108,7 @@ impl ActiveRun {
             "operation": self.operation,
             "state": self.state,
             "error": self.error,
+            "result": self.result,
             "progress": self.progress.snapshot()
         })
     }
@@ -421,6 +497,7 @@ fn cmd_plan(state: tauri::State<'_, DesktopState>, req: PlanRequest) -> Result<V
                 operation: "plan".to_owned(),
                 state: "running".to_owned(),
                 error: None,
+                result: None,
                 progress: progress.clone(),
                 cancel: cancel.clone(),
             },
@@ -430,6 +507,7 @@ fn cmd_plan(state: tauri::State<'_, DesktopState>, req: PlanRequest) -> Result<V
     let runs_bg = state.runs.clone();
     let job_bg = job.clone();
     std::thread::spawn(move || {
+        let _sleep = SleepGuard::acquire();
         let outcome = (|| -> Result<(), String> {
             let raw_inputs: Vec<PathBuf> = req.inputs.iter().map(PathBuf::from).collect();
             let inputs = if req.source_kind.as_deref() == Some("apple-photos") {
@@ -481,11 +559,18 @@ fn cmd_plan(state: tauri::State<'_, DesktopState>, req: PlanRequest) -> Result<V
                 Ok(()) => {
                     run.state = "completed".to_owned();
                     run.progress.set_phase("completed");
+                    notify_os(
+                        "ArchiveFerry",
+                        "Análisis completado. Listo para revisar y copiar.",
+                    );
                 }
                 Err(msg) => {
                     run.state = "error".to_owned();
                     run.error = Some(msg.clone());
                     run.progress.log(format!("Stopped: {msg}"));
+                    if !msg.to_lowercase().contains("cancelled by user") {
+                        notify_os("ArchiveFerry", &format!("Análisis detenido: {msg}"));
+                    }
                 }
             }
         }
@@ -526,6 +611,8 @@ fn cmd_migrate(
     job: String,
     profile: String,
     continue_on_error: bool,
+    max_bandwidth_mbps: Option<u64>,
+    fast_preflight: Option<bool>,
 ) -> Result<Value, String> {
     let prof = match profile.as_str() {
         "eco" => engine::ExecutionProfile::Eco,
@@ -544,6 +631,7 @@ fn cmd_migrate(
                 operation: "migrate".to_owned(),
                 state: "running".to_owned(),
                 error: None,
+                result: None,
                 progress: progress.clone(),
                 cancel: cancel.clone(),
             },
@@ -553,11 +641,13 @@ fn cmd_migrate(
     let runs_bg = state.runs.clone();
     let job_bg = path.clone();
     std::thread::spawn(move || {
+        let _sleep = SleepGuard::acquire();
         let opts = engine::MigrateOptions {
             profile: prof,
             continue_on_error,
-            max_bandwidth_mbps: None,
+            max_bandwidth_mbps: max_bandwidth_mbps.filter(|&v| v > 0),
             progress_stderr: false,
+            fast_preflight: fast_preflight.unwrap_or(true),
             cancel: Some(cancel),
             progress: Some(progress.clone()),
         };
@@ -569,12 +659,19 @@ fn cmd_migrate(
                 Ok(()) => {
                     run.state = "completed".to_owned();
                     run.progress.set_phase("completed");
+                    notify_os(
+                        "ArchiveFerry",
+                        "Migración completada y verificada byte a byte.",
+                    );
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     run.state = "error".to_owned();
                     run.error = Some(msg.clone());
                     run.progress.log(format!("Stopped: {msg}"));
+                    if !msg.to_lowercase().contains("cancelled by user") {
+                        notify_os("ArchiveFerry", &format!("Migración detenida: {msg}"));
+                    }
                 }
             }
         }
@@ -613,15 +710,51 @@ async fn cmd_rebind_destination(job: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn cmd_verify(job: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = PathBuf::from(&job);
-        engine::verify_with_workers(&path, 2).map_err(err_str)?;
-        let status = engine::status(&path).map_err(err_str)?;
-        Ok(json!({ "job": path.to_string_lossy(), "status": status }))
-    })
-    .await
-    .map_err(err_str)?
+fn cmd_verify(state: tauri::State<'_, DesktopState>, job: String) -> Result<Value, String> {
+    let path = PathBuf::from(&job);
+    let progress = Arc::new(engine::ProgressTracker::new("verifying"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut runs = state.runs.lock().map_err(err_str)?;
+        runs.insert(
+            path.clone(),
+            ActiveRun {
+                operation: "verify".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                result: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let runs_bg = state.runs.clone();
+    let job_bg = path.clone();
+    std::thread::spawn(move || {
+        let _sleep = SleepGuard::acquire();
+        let res = engine::verify_with_progress(&job_bg, 4, Some(&progress), Some(&cancel));
+        if let Ok(mut runs) = runs_bg.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match res {
+                Ok(()) => {
+                    run.state = "completed".to_owned();
+                    run.progress.set_phase("completed");
+                    notify_os(
+                        "ArchiveFerry",
+                        "Verificación SHA-256 completada sin errores.",
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
+        }
+    });
+    Ok(json!({ "started": true, "job": job }))
 }
 
 #[tauri::command]
@@ -699,9 +832,90 @@ async fn cmd_export_albums(job: String, mode: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn cmd_restore_batch(job: String) -> Result<Value, String> {
+fn cmd_restore_batch(state: tauri::State<'_, DesktopState>, job: String) -> Result<Value, String> {
+    let path = PathBuf::from(&job);
+    let progress = Arc::new(engine::ProgressTracker::new("restoring-metadata"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut runs = state.runs.lock().map_err(err_str)?;
+        runs.insert(
+            path.clone(),
+            ActiveRun {
+                operation: "restore-batch".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                result: None,
+                progress: progress.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let runs_bg = state.runs.clone();
+    let job_bg = path.clone();
+    std::thread::spawn(move || {
+        let _sleep = SleepGuard::acquire();
+        let res = engine::restore_batch_with_progress(
+            &job_bg,
+            &[],
+            false,
+            Some(&progress),
+            Some(&cancel),
+        );
+        if let Ok(mut runs) = runs_bg.lock()
+            && let Some(run) = runs.get_mut(&job_bg)
+        {
+            match res {
+                Ok(val) => {
+                    run.state = "completed".to_owned();
+                    run.result = Some(val);
+                    run.progress.set_phase("completed");
+                    notify_os("ArchiveFerry", "Restauración de metadatos completada.");
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    run.state = "error".to_owned();
+                    run.error = Some(msg.clone());
+                    run.progress.log(format!("Stopped: {msg}"));
+                }
+            }
+        }
+    });
+    Ok(json!({ "started": true, "job": job }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn cmd_push_immich(
+    job: String,
+    url: String,
+    api_key: String,
+    create_albums: bool,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        engine::restore_batch(&PathBuf::from(job), &[], false).map_err(err_str)
+        let _sleep = SleepGuard::acquire();
+        engine::adapters::immich::push_job_to_immich(
+            &PathBuf::from(job),
+            &url,
+            api_key,
+            create_albums,
+        )
+        .map_err(err_str)
+    })
+    .await
+    .map_err(err_str)?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn cmd_push_sftp(
+    job: String,
+    host: String,
+    port: u16,
+    remote_dir: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _sleep = SleepGuard::acquire();
+        let target =
+            engine::adapters::sftp::SftpTarget::new(&host, port, &remote_dir).map_err(err_str)?;
+        target.push_job(&PathBuf::from(job)).map_err(err_str)
     })
     .await
     .map_err(err_str)?
@@ -737,6 +951,27 @@ fn main() {
         .manage(DesktopState::default())
         .setup(|app| {
             apply_runtime_icon(app);
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let win_clone = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
+                        paths, ..
+                    }) = event
+                    {
+                        let list: Vec<String> = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        if let Ok(payload) = serde_json::to_string(&list) {
+                            let js = format!(
+                                "window.dispatchEvent(new CustomEvent('af-file-drop', {{ detail: {payload} }}));"
+                            );
+                            let _ = win_clone.eval(&js);
+                        }
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -760,7 +995,9 @@ fn main() {
             cmd_audit,
             cmd_dedup,
             cmd_export_albums,
-            cmd_restore_batch
+            cmd_restore_batch,
+            cmd_push_immich,
+            cmd_push_sftp
         ])
         .run(tauri::generate_context!())
         .expect("error while running ArchiveFerry Desktop");

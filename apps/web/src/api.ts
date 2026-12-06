@@ -40,9 +40,10 @@ export interface LiveProgress {
 }
 
 export interface ActiveTaskInfo {
-  operation: "plan" | "migrate" | string;
+  operation: "plan" | "migrate" | "verify" | "restore-batch" | string;
   state: "running" | "completed" | "error" | string;
   error?: string | null;
+  result?: Record<string, unknown> | null;
   progress?: LiveProgress;
 }
 
@@ -63,6 +64,10 @@ export interface JobStatusData {
     unresolved_sidecars: number;
     zero_byte_media?: number;
     quarantined_entries?: number;
+    photos?: number;
+    videos?: number;
+    albums?: number;
+    sidecars?: number;
     physical_files: number;
     planned_output_bytes: number;
     shared_output_references: number;
@@ -216,7 +221,13 @@ export const api = {
 
   migrate: (
     token: string,
-    body: { job: string; profile: string; continue_on_error: boolean }
+    body: {
+      job: string;
+      profile: string;
+      continue_on_error: boolean;
+      max_bandwidth_mbps?: number | null;
+      fast_preflight?: boolean;
+    }
   ) =>
     isTauriDesktop()
       ? tauriInvoke<{ started: boolean }>("cmd_migrate", body)
@@ -234,8 +245,8 @@ export const api = {
 
   verify: (token: string, job: string) =>
     isTauriDesktop()
-      ? tauriInvoke<JobStatusEnvelope>("cmd_verify", { job })
-      : webFetch<JobStatusEnvelope>("/api/verify", token, "POST", { job }),
+      ? tauriInvoke<{ started: boolean; job: string }>("cmd_verify", { job })
+      : webFetch<{ started: boolean; job: string }>("/api/verify", token, "POST", { job }),
 
   conflicts: (token: string, job: string) =>
     isTauriDesktop()
@@ -278,6 +289,22 @@ export const api = {
 
   restoreBatch: (token: string, job: string) =>
     isTauriDesktop()
-      ? tauriInvoke<Record<string, unknown>>("cmd_restore_batch", { job })
-      : webFetch<Record<string, unknown>>("/api/restore-batch", token, "POST", { job })
+      ? tauriInvoke<{ started: boolean; job: string }>("cmd_restore_batch", { job })
+      : webFetch<{ started: boolean; job: string }>("/api/restore-batch", token, "POST", { job }),
+
+  pushImmich: (
+    token: string,
+    body: { job: string; url: string; api_key: string; create_albums: boolean }
+  ) =>
+    isTauriDesktop()
+      ? tauriInvoke<Record<string, unknown>>("cmd_push_immich", body)
+      : webFetch<Record<string, unknown>>("/api/push-immich", token, "POST", body),
+
+  pushSftp: (
+    token: string,
+    body: { job: string; host: string; port: number; remote_dir: string }
+  ) =>
+    isTauriDesktop()
+      ? tauriInvoke<Record<string, unknown>>("cmd_push_sftp", body)
+      : webFetch<Record<string, unknown>>("/api/push-sftp", token, "POST", body)
 };
